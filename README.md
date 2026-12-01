@@ -340,7 +340,6 @@ This can be run on a controlled workstation or build agent:
   -SelfContained:$false
 ```
 
-For a Windows Hybrid Worker, use `-RuntimeIdentifier win-x64`.
 
 ## 7. Configure LTRTool
 
