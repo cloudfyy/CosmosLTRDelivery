@@ -1,0 +1,488 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using CosmosLab.Common;
+using Serilog;
+using Serilog.Core;
+using Serilog.Events;
+
+namespace CosmosLab.LTRTool.Tests;
+
+[TestClass]
+public sealed class RestorePlanTests
+{
+    [TestMethod]
+    public async Task NoSqlPlanPersistsReportAndCountsDeltaOverlayByIdentity()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one","value":"never-log-this-value"}"""],
+            ["""{"id":"a","pk":"one","value":2}""", """{"id":"b","pk":"one"}"""]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.IsTrue(plan.SourceValidated);
+        Assert.IsTrue(plan.TargetValidated);
+        Assert.IsFalse(plan.DataWritten);
+        Assert.AreEqual(1L, plan.Resources.Single().BaseRecords);
+        Assert.AreEqual(2L, plan.Resources.Single().DeltaRecords);
+        Assert.AreEqual(2L, plan.Resources.Single().ExpectedDocuments);
+        Assert.IsTrue(plan.Findings.Any(finding => finding.Code == "NotPointInTimeRestore"));
+        using var report = JsonDocument.Parse(await File.ReadAllTextAsync(plan.PlanPath));
+        Assert.AreEqual("restorePlan", report.RootElement.GetProperty("operation").GetString());
+        Assert.IsFalse(report.RootElement.GetProperty("dataWritten").GetBoolean());
+        Assert.AreEqual(plan.RestoreId, report.RootElement.GetProperty("restoreId").GetString());
+        Assert.IsTrue(fixture.Events.Events.Any(item => item.Properties.ContainsKey("restoreId")));
+        Assert.IsTrue(fixture.Events.Events.Any(item => item.Properties.ContainsKey("stage")));
+        Assert.IsFalse(string.Join("\n", fixture.Events.Events.Select(item => item.RenderMessage()))
+            .Contains("never-log-this-value", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task HierarchicalKeysDistinguishMissingAndNullComponents()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"same","tenant":{"id":"a"},"user":null}""",
+             """{"id":"same","tenant":{"id":"a"}}"""],
+            paths: ["/tenant/id", "/user"]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.AreEqual(2L, plan.Resources.Single().ExpectedDocuments);
+    }
+
+    [TestMethod]
+    public async Task GremlinPlanValidatesCrossPartitionEdgesAfterVertices()
+    {
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("a", "p1"), Vertex("b", "p2")],
+            [Edge("ab", "a", "p1", "b", "p2")]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.AreEqual(2L, plan.Resources.Single().Vertices);
+        Assert.AreEqual(1L, plan.Resources.Single().Edges);
+        Assert.AreEqual(1, fixture.Target.Calls);
+        Assert.IsFalse(plan.DataWritten);
+    }
+
+    [TestMethod]
+    public async Task ExplicitGremlinEndpointPartitionKeysResolveDuplicateIds()
+    {
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("a", "p1"), Vertex("b", "p2"), Vertex("b", "p3")],
+            [Edge("ab", "a", "p1", "b", "p3")]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.IsTrue(plan.SourceValidated);
+        Assert.AreEqual(1, fixture.Target.Calls);
+    }
+
+    [TestMethod]
+    public async Task MissingGremlinEndpointIsNotSilentlySkipped()
+    {
+        using var fixture = PlanFixture.Gremlin([Vertex("a", "p1")],
+            [Edge("ab", "a", "p1", "missing", "p2")]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.AreEqual(0, fixture.Target.Calls);
+    }
+
+    [TestMethod]
+    public async Task GremlinEndpointMustIncludeAResolvedPartitionKey()
+    {
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("a", "p1"), Vertex("b", "p2")],
+            [Edge("ab", "a", "p1", "b", "wrong-partition")]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.AreEqual(0, fixture.Target.Calls);
+        Assert.IsTrue(plan.Findings.Any(finding =>
+            finding.Code == "SourceNotRecoverable" &&
+            finding.Message.Contains("missing vertex", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    [TestMethod]
+    public async Task CorruptPayloadFailsIntegrityCheckBeforeTargetAccess()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Source.Files["data/db/source/part-00001.json.gz"][0] ^= 0xff;
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync());
+        Assert.AreEqual(0, fixture.Target.Calls);
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(3)]
+    public async Task UnsupportedSchemaCannotProduceAReadyPlan(int schemaVersion)
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.ReplaceManifest(fixture.Manifest with { SchemaVersion = schemaVersion });
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync());
+        Assert.AreEqual(0, fixture.Target.Calls);
+    }
+
+    [TestMethod]
+    public async Task UnsafeRecoveryPathIsRejectedBeforeDownload()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        var files = fixture.Manifest.Files.ToArray();
+        files[0] = files[0] with { Path = "../escape.json.gz" };
+        fixture.ReplaceManifest(fixture.Manifest with { Files = files });
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.RunAsync());
+        Assert.DoesNotContain("../escape.json.gz", fixture.Source.Reads);
+        Assert.AreEqual(0, fixture.Target.Calls);
+    }
+
+    [TestMethod]
+    public async Task MissingCompletedMarkerIsRejected()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Source.Files.Remove("status/COMPLETED");
+
+        await Assert.ThrowsAsync<FileNotFoundException>(() => fixture.RunAsync());
+        Assert.AreEqual(0, fixture.Target.Calls);
+    }
+
+    [TestMethod]
+    public async Task NonemptyTargetRequiresExplicitUpsertIntent()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Target.HasData = true;
+        var createOnly = await fixture.RunAsync();
+        Assert.AreEqual("Blocked", createOnly.Status);
+        Assert.IsTrue(createOnly.Findings.Any(finding => finding.Code == "TargetNotEmpty"));
+
+        fixture.Configuration = fixture.Configuration with { WriteMode = RestoreWriteMode.Upsert };
+        var upsert = await fixture.RunAsync();
+        Assert.AreEqual("Ready", upsert.Status);
+        Assert.IsTrue(upsert.Findings.Any(finding => finding.Code == "OverwriteExplicitlyRequested"));
+        Assert.IsFalse(upsert.DataWritten);
+    }
+
+    [TestMethod]
+    [DataRow("partition", "PartitionKeyMismatch")]
+    [DataRow("unique", "UniqueKeyPolicyMismatch")]
+    [DataRow("ttl", "TtlMismatch")]
+    public async Task IncompatibleTargetIsBlocked(string field, string expectedCode)
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        switch (field)
+        {
+            case "partition":
+                fixture.Target.Metadata["partitionKey"]!["paths"] = new JsonArray("/other");
+                break;
+            case "unique":
+                fixture.Target.Metadata["uniqueKeyPolicy"] = JsonNode.Parse(
+                    """{"uniqueKeys":[{"paths":["/email"]}]}""");
+                break;
+            case "ttl":
+                fixture.Target.Metadata["defaultTtl"] = 60;
+                break;
+        }
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.IsTrue(plan.SourceValidated);
+        Assert.IsFalse(plan.TargetValidated);
+        Assert.IsTrue(plan.Findings.Any(finding => finding.Code == expectedCode));
+    }
+
+    [TestMethod]
+    public async Task TtlDataRequiresAnExplicitFutureExecutionPolicy()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one","ttl":60}""" ]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.IsTrue(plan.SourceValidated);
+        Assert.IsTrue(plan.TargetValidated);
+        Assert.IsTrue(plan.Findings.Any(finding => finding.Code == "TtlPolicyRequired"));
+    }
+
+    [TestMethod]
+    public async Task SameAccountGuardDoesNotProbeSourceAsATarget()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Configuration = fixture.Configuration with
+        {
+            Target = fixture.Configuration.Target with
+            {
+                AccountResourceId = fixture.Configuration.Target.AccountResourceId
+                    .Replace("/targetaccount", "/sourceaccount", StringComparison.Ordinal)
+            }
+        };
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.AreEqual(0, fixture.Target.Calls);
+        Assert.IsTrue(plan.Findings.Any(finding => finding.Code == "SourceTargetAccountMatch"));
+    }
+
+    [TestMethod]
+    public async Task MissingPrecreatedTargetIsNotCreated()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Target.Exists = false;
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.IsTrue(plan.Findings.Any(finding => finding.Code == "TargetMissing"));
+    }
+
+    [TestMethod]
+    public void ExecutionAndDuplicateOptionsAreRejected()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            RestoreOptions.Parse(["restore", "--config", "restore.json", "--mode", "Apply"]));
+        Assert.Throws<ArgumentException>(() =>
+            RestoreOptions.Parse(["restore", "--config", "a.json", "--config", "b.json"]));
+        Assert.Throws<ArgumentException>(() => RestoreOptions.Parse(["restore"]));
+    }
+
+    [TestMethod]
+    public void RestoreConfigurationLoadsStringWriteModeAndRejectsUnknownFields()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        var json = JsonSerializer.SerializeToNode(fixture.Configuration, LtrJson.Options)!.AsObject();
+        json["writeMode"] = "Upsert";
+        var loaded = fixture.LoadConfiguration(json);
+        Assert.AreEqual(RestoreWriteMode.Upsert, loaded.WriteMode);
+        Assert.AreEqual("target", loaded.Target.Containers["source"]);
+
+        json["unexpectedOption"] = true;
+        Assert.Throws<JsonException>(() => fixture.LoadConfiguration(json));
+    }
+
+    private static string Vertex(string id, string partition) => JsonSerializer.Serialize(new
+    {
+        schemaVersion = RecoverySetSchema.CurrentVersion,
+        id,
+        label = "person",
+        type = "vertex",
+        partitionKey = partition,
+        properties = new
+        {
+            pk = new[] { new { value = partition } },
+            tags = new[] { new { value = "one" }, new { value = "two" } }
+        }
+    });
+
+    private static string Edge(
+        string id,
+        string outId,
+        string outPartition,
+        string inId,
+        string inPartition) => JsonSerializer.Serialize(new
+    {
+        schemaVersion = RecoverySetSchema.CurrentVersion,
+        id,
+        label = "knows",
+        type = "edge",
+        outVertex = new { id = outId, label = "person", partitionKey = outPartition },
+        inVertex = new { id = inId, label = "person", partitionKey = inPartition },
+        properties = new { weight = new[] { 2 } }
+    });
+}
+
+internal sealed class PlanFixture : IDisposable
+{
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"cosmos-restore-tests-{Guid.NewGuid():N}");
+    private readonly Serilog.Core.Logger logger;
+    public MemoryRecoverySource Source { get; } = new();
+    public RecordingTargetReader Target { get; }
+    public RecordingLogSink Events { get; } = new();
+    public RecoveryManifest Manifest { get; private set; }
+    public RestoreConfiguration Configuration { get; set; }
+
+    private PlanFixture(LtrApi api, string[] documents, string[]? extra, string[] paths)
+    {
+        logger = new LoggerConfiguration().Enrich.FromLogContext().WriteTo.Sink(Events).CreateLogger();
+        var metadata = JsonNode.Parse("""
+            {"id":"source","partitionKey":{"paths":["/pk"],"kind":"Hash","version":"V2"},
+             "uniqueKeyPolicy":{"uniqueKeys":[]},"indexingPolicy":{"indexingMode":"consistent"},
+             "defaultTtl":null}
+            """)!.AsObject();
+        metadata["partitionKey"]!["paths"] = new JsonArray(paths.Select(path => JsonValue.Create(path)).ToArray());
+        metadata["partitionKey"]!["kind"] = paths.Length > 1 ? "MultiHash" : "Hash";
+        Target = new RecordingTargetReader(metadata.DeepClone().AsObject());
+        Target.Metadata["id"] = "target";
+        Target.Metadata["partitionKey"]!["version"] = 2;
+        Configuration = new RestoreConfiguration(
+            "AzureChinaCloud",
+            new RestoreSourceSettings(
+                "https://archive.blob.core.chinacloudapi.cn/", "backups", "sourceaccount", "2026-11"),
+            new RestoreTargetSettings(
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.DocumentDB/databaseAccounts/targetaccount",
+                "restoredb", new Dictionary<string, string> { ["source"] = "target" }),
+            WorkingDirectory: root);
+        var records = new List<RecoveryFile>();
+        void Add(string path, string[] lines)
+        {
+            var bytes = Compress(lines);
+            Source.Files.Add(path, bytes);
+            records.Add(Record(path, bytes, lines.LongLength));
+        }
+        if (api == LtrApi.NoSql)
+        {
+            Add("data/db/source/part-00001.json.gz", documents);
+            if (extra is not null)
+            {
+                Add("changefeed/db/source/delta-00001.json.gz", extra);
+            }
+        }
+        else
+        {
+            Add("data/db/source/vertices/part-00001.json.gz", documents);
+            Add("data/db/source/edges/part-00001.json.gz", extra ?? []);
+        }
+        const string backupId = "cosmos-sourceaccount-2026-11";
+        var checksumBytes = JsonSerializer.SerializeToUtf8Bytes(
+            new ChecksumManifest(
+                RecoverySetSchema.CurrentVersion, backupId, [.. records]), LtrJson.Options);
+        Source.Files.Add("checksums.json", checksumBytes);
+        records.Add(Record("checksums.json", checksumBytes, 1));
+        var count = documents.LongLength + (api == LtrApi.Gremlin ? extra?.LongLength ?? 0 : 0);
+        var sealedFeed = api == LtrApi.NoSql && extra is not null;
+        Manifest = new RecoveryManifest(
+            RecoverySetSchema.CurrentVersion,
+            backupId, "2026-11-01T00:00:00Z", "2026-11-01T01:00:00Z",
+            "sourceaccount", api.ToString(), "chinanorth3", "AzureChinaCloud", "test", "1",
+            new JsonObject(), new JsonObject(),
+            [new ContainerRecoveryMetadata("db", "source", api.ToString(), metadata,
+                sealedFeed ? "LatestVersion" : "NotRequested", sealedFeed, count, 0,
+                api == LtrApi.Gremlin
+                    ? new GremlinRecoveryStatistics(
+                        documents.LongLength,
+                        extra?.LongLength ?? 0,
+                        CountLabels(documents),
+                        CountLabels(extra ?? []))
+                    : null)],
+            new Dictionary<string, long> { ["db/source"] = count },
+            [.. records],
+            sealedFeed ? [new ChangeFeedPosition("db", "source", "range", "start", "end", extra!.LongLength, 0)] : [],
+            new RecoveryValidation(true, true, true, false, [], []),
+            new ReplicationValidation(false, "NotConfigured", null, 0, 0, null), "Completed");
+        Source.Files.Add("status/COMPLETED", []);
+        ReplaceManifest(Manifest);
+    }
+
+    public static PlanFixture NoSql(string[] documents, string[]? delta = null, string[]? paths = null) =>
+        new(LtrApi.NoSql, documents, delta, paths ?? ["/pk"]);
+
+    public static PlanFixture Gremlin(string[] vertices, string[] edges) =>
+        new(LtrApi.Gremlin, vertices, edges, ["/pk"]);
+
+    public void ReplaceManifest(RecoveryManifest manifest)
+    {
+        Manifest = manifest;
+        Source.Files["manifest.json"] = JsonSerializer.SerializeToUtf8Bytes(manifest, LtrJson.Options);
+    }
+
+    public Task<RestorePlan> RunAsync() =>
+        new RestoreApplication(Configuration, Source, Target, logger).RunAsync();
+
+    public RestoreConfiguration LoadConfiguration(JsonObject json)
+    {
+        Directory.CreateDirectory(root);
+        var path = Path.Combine(root, "restore.json");
+        File.WriteAllText(path, json.ToJsonString(LtrJson.Options));
+        return RestoreConfiguration.Load(path);
+    }
+
+    private static byte[] Compress(string[] lines)
+    {
+        using var output = new MemoryStream();
+        using (var gzip = new GZipStream(output, CompressionLevel.SmallestSize, leaveOpen: true))
+        using (var writer = new StreamWriter(gzip, new UTF8Encoding(false)))
+        {
+            foreach (var line in lines)
+            {
+                writer.WriteLine(line);
+            }
+        }
+        return output.ToArray();
+    }
+
+    private static RecoveryFile Record(string path, byte[] bytes, long count) =>
+        new(path, bytes.LongLength, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), count, 0);
+
+    private static Dictionary<string, long> CountLabels(IEnumerable<string> records)
+    {
+        var counts = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var record in records)
+        {
+            using var document = JsonDocument.Parse(record);
+            var label = document.RootElement.GetProperty("label").GetString()!;
+            counts[label] = counts.TryGetValue(label, out var count) ? count + 1 : 1;
+        }
+        return counts;
+    }
+
+    public void Dispose()
+    {
+        logger.Dispose();
+        if (Directory.Exists(root))
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+}
+
+internal sealed class MemoryRecoverySource : IRecoverySetSource
+{
+    public Dictionary<string, byte[]> Files { get; } = new(StringComparer.Ordinal);
+    public List<string> Reads { get; } = [];
+
+    public Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Reads.Add(relativePath);
+        if (!Files.TryGetValue(relativePath, out var bytes))
+        {
+            throw new FileNotFoundException("Synthetic recovery file missing.", relativePath);
+        }
+        return Task.FromResult<Stream>(new MemoryStream(bytes, writable: false));
+    }
+}
+
+internal sealed class RecordingTargetReader(JsonObject metadata) : IRestoreTargetReader
+{
+    public JsonObject Metadata { get; } = metadata;
+    public bool Exists { get; set; } = true;
+    public bool HasData { get; set; }
+    public int Calls { get; private set; }
+
+    public Task<RestoreTargetSnapshot> ReadAsync(
+        RestoreConfiguration configuration,
+        LtrApi api,
+        string targetContainer,
+        CancellationToken cancellationToken)
+    {
+        Calls++;
+        return Task.FromResult(new RestoreTargetSnapshot(Exists, Exists ? Metadata : null, HasData));
+    }
+}
+
+internal sealed class RecordingLogSink : ILogEventSink
+{
+    public List<LogEvent> Events { get; } = [];
+    public void Emit(LogEvent logEvent) => Events.Add(logEvent);
+}

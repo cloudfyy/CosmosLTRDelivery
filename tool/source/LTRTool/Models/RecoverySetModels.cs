@@ -3,6 +3,11 @@ using System.Text.Json.Serialization;
 
 namespace CosmosLab.LTRTool;
 
+public static class RecoverySetSchema
+{
+    public const int CurrentVersion = 2;
+}
+
 public sealed record LtrTarget(
     LtrApi Api,
     string AccountName,
@@ -68,7 +73,14 @@ public sealed record ContainerRecoveryMetadata(
     string ChangeFeedMode,
     bool ChangeFeedSealed,
     long ItemCount,
-    double RequestCharge);
+    double RequestCharge,
+    GremlinRecoveryStatistics? GremlinStatistics = null);
+
+public sealed record GremlinRecoveryStatistics(
+    long VertexCount,
+    long EdgeCount,
+    Dictionary<string, long> VertexCountsByLabel,
+    Dictionary<string, long> EdgeCountsByLabel);
 
 public sealed record ReplicationValidation(
     bool Required,

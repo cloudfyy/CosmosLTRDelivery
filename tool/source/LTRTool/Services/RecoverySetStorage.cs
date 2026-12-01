@@ -546,7 +546,8 @@ public sealed class RecoverySetStorage
             RecoverySetLocation location,
             LtrTarget expectedTarget)
         {
-            if (manifest.Status != "Completed" ||
+            if (manifest.SchemaVersion != RecoverySetSchema.CurrentVersion ||
+                manifest.Status != "Completed" ||
                 manifest.BackupId != location.BackupId ||
                 manifest.SourceAccount != expectedTarget.AccountName ||
                 manifest.SourceApi != expectedTarget.Api.ToString())
@@ -573,11 +574,12 @@ public sealed class RecoverySetStorage
             }
         }
 
-    private static void ValidateChecksums(
+    internal static void ValidateChecksums(
             RecoveryManifest manifest,
             ChecksumManifest checksums)
         {
-            if (checksums.BackupId != manifest.BackupId)
+            if (checksums.SchemaVersion != RecoverySetSchema.CurrentVersion ||
+                checksums.BackupId != manifest.BackupId)
             {
                 throw new InvalidDataException(
                     "Existing checksums manifest has a different backup ID.");
@@ -627,7 +629,7 @@ public sealed class RecoverySetStorage
             IsReplicaAvailabilityError(error.InnerException);
     }
 
-    private static void ValidateRelativePath(string relativePath)
+    internal static void ValidateRelativePath(string relativePath)
         {
             if (string.IsNullOrWhiteSpace(relativePath) ||
                 relativePath.StartsWith('/') ||

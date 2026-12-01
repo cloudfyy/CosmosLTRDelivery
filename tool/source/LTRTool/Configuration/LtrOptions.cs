@@ -183,9 +183,12 @@ COSMOS_LTR_RESOURCE_GROUP, COSMOS_LTR_STORAGE_BLOB_ENDPOINT.
 Working directory precedence: --working-directory,
 COSMOS_LTR_WORKING_DIRECTORY, backup.workingDirectory in --config,
 then the OS temporary directory's cosmos-ltr subdirectory.
+
+Read-only restore planning: LTRTool restore --config FILE --mode Plan
+Use LTRTool restore --help for the separate restore configuration contract.
 """;
 
-    private static Dictionary<string, string> ParseArguments(string[] arguments)
+    internal static Dictionary<string, string> ParseArguments(string[] arguments)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var start = arguments.Length > 0 && !arguments[0].StartsWith("--", StringComparison.Ordinal) ? 1 : 0;
@@ -331,4 +334,7 @@ then the OS temporary directory's cosmos-ltr subdirectory.
         throw new ArgumentException("--api must be Both, NoSql, or Gremlin.");
 }
 
-public sealed class LtrHelpRequestedException : Exception;
+public sealed class LtrHelpRequestedException(string? usage = null) : Exception
+{
+    public string Usage { get; } = usage ?? LtrOptions.Usage;
+}

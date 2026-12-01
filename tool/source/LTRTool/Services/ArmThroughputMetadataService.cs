@@ -200,7 +200,7 @@ public sealed class ArmThroughputMetadataService
         return ParseThroughputMetadata(resourceDocument.RootElement, "dedicated");
     }
 
-    private async Task<JsonObject?> ReadResourceAsync(
+    internal async Task<JsonObject?> ReadResourceAsync(
         string resourcePath,
         string scopeName,
         bool allowNotFound,

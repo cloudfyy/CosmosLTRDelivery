@@ -58,7 +58,7 @@ public sealed class RecoverySetFinalizer
         }
 
         var checksums = new ChecksumManifest(
-            1,
+            RecoverySetSchema.CurrentVersion,
             location.BackupId,
             stagedFiles.Select(ToRecoveryFile).ToArray());
         var checksumsPath = Path.Combine(workRoot, "checksums.json");
@@ -189,7 +189,7 @@ public sealed class RecoverySetFinalizer
             .Select(ToRecoveryFile)
             .ToArray();
         return new RecoveryManifest(
-            1,
+            RecoverySetSchema.CurrentVersion,
             location.BackupId,
             startUtc.ToString("O", CultureInfo.InvariantCulture),
             sealUtc.ToString("O", CultureInfo.InvariantCulture),

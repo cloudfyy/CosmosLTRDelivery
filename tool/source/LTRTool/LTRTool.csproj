@@ -9,6 +9,7 @@
     <AssemblyName>LTRTool</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <ProjectReference Include="../Common/Lab.Common.csproj" />
     <PackageReference Include="Azure.Storage.Blobs" Version="12.29.1" />
     <PackageReference Include="Gremlin.Net" Version="3.4.13" />

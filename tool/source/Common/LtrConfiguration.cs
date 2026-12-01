@@ -152,7 +152,7 @@ public sealed record LtrConfiguration(
         }
     }
 
-    private static void ValidateEndpoint(
+    internal static void ValidateEndpoint(
         string endpoint,
         string hostSuffix,
         string description)
@@ -171,7 +171,7 @@ public sealed record LtrConfiguration(
         }
     }
 
-    private static void ValidateAccountResourceId(string resourceId)
+    internal static void ValidateAccountResourceId(string resourceId)
     {
         var segments = resourceId.Trim('/').Split('/');
         if (segments.Length != 8 ||

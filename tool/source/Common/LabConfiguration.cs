@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Azure.Core;
 using Azure.Identity;
 
@@ -97,6 +98,27 @@ public sealed record LabConfiguration(
         }
     }
 
+    public static void ValidateCosmosAccountName(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            !Regex.IsMatch(value, "^[a-z0-9-]{3,44}$", RegexOptions.CultureInvariant))
+        {
+            throw new ArgumentException(
+                "Cosmos account name must be 3-44 lowercase letters, digits, or hyphens.");
+        }
+    }
+
+    public static void ValidateBlobContainerName(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            !Regex.IsMatch(value, "^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]$",
+                RegexOptions.CultureInvariant))
+        {
+            throw new ArgumentException(
+                "Storage container name must be 3-63 lowercase letters, digits, or hyphens without consecutive hyphens.");
+        }
+    }
+
     private static void ValidateNames(string[] names, int minimum, int maximum, string description)
     {
         ArgumentNullException.ThrowIfNull(names);
@@ -154,20 +176,26 @@ public sealed record CloudEnvironment(
         ExcludeInteractiveBrowserCredential = true
     });
 
-    public async Task<string> ReadGremlinKeyAsync(TokenCredential credential, string accountResourceId)
+    public async Task<string> ReadGremlinKeyAsync(
+        TokenCredential credential,
+        string accountResourceId,
+        bool readOnly = false,
+        CancellationToken cancellationToken = default)
     {
         var scope = $"{ManagementEndpoint.AbsoluteUri.TrimEnd('/')}/.default";
-        var token = await credential.GetTokenAsync(new TokenRequestContext([scope]), CancellationToken.None);
+        var token = await credential.GetTokenAsync(new TokenRequestContext([scope]), cancellationToken);
         using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        var operation = readOnly ? "readonlykeys" : "listKeys";
         using var request = new HttpRequestMessage(
             HttpMethod.Post,
-            new Uri(ManagementEndpoint, $"{accountResourceId}/listKeys?api-version=2024-05-15"));
+            new Uri(ManagementEndpoint, $"{accountResourceId}/{operation}?api-version=2024-05-15"));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Token);
         request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
-        using var response = await httpClient.SendAsync(request);
+        using var response = await httpClient.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        if (!document.RootElement.TryGetProperty("primaryMasterKey", out var property) ||
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        var propertyName = readOnly ? "primaryReadonlyMasterKey" : "primaryMasterKey";
+        if (!document.RootElement.TryGetProperty(propertyName, out var property) ||
             property.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(property.GetString()))
         {
             throw new InvalidDataException("ARM did not return a usable Gremlin account key.");

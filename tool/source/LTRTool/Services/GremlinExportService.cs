@@ -1,6 +1,4 @@
 using System.Globalization;
-using System.IO.Compression;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -21,7 +19,8 @@ public sealed class GremlinExportService
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
     private readonly CosmosMetadataService metadata;
-    private readonly RequestChargeThrottle throttle;
+    private readonly GremlinPagedExporter pagedExporter;
+    private readonly GremlinQueryExecutor queryExecutor;
     private readonly ILogger logger;
 
     public GremlinExportService(
@@ -30,8 +29,9 @@ public sealed class GremlinExportService
         ILogger logger)
     {
         this.metadata = metadata;
-        this.throttle = throttle;
         this.logger = logger.ForContext<GremlinExportService>();
+        queryExecutor = new GremlinQueryExecutor(throttle, this.logger);
+        pagedExporter = new GremlinPagedExporter(queryExecutor, this.logger);
     }
 
     public async Task<AccountExportResult> ExportAsync(
@@ -53,7 +53,8 @@ public sealed class GremlinExportService
         var samples = new List<SampleQueryValidation>();
         var itemCounts = new Dictionary<string, long>(StringComparer.Ordinal);
         const string warning =
-            "Gremlin API containers do not expose NoSQL Feed Range/Change Feed sealing; the graph is fully exported by g.V() and g.E().";
+            "Gremlin API containers do not expose NoSQL Feed Range/Change Feed sealing; " +
+            "schema-v2 uses paged vertices and edges with explicit endpoint partition keys.";
         var warnings = new[] { warning };
 
         WriteJsonFile(workRoot, "metadata/account.json", account.Metadata);
@@ -85,7 +86,8 @@ public sealed class GremlinExportService
                 cancellationToken));
 
             var graphResult = await ExportGraphAsync(
-                target, key, graphName, options, workRoot, cancellationToken);
+                target, key, graphName, options, workRoot,
+                containerSnapshot.Metadata, cancellationToken);
             files.AddRange(graphResult.Files);
             itemCounts[$"{target.DatabaseName}/{graphName}"] = graphResult.ItemCount;
             containers.Add(new ContainerRecoveryMetadata(
@@ -96,7 +98,8 @@ public sealed class GremlinExportService
                 "NotSupportedForGremlin",
                 false,
                 graphResult.ItemCount,
-                graphResult.RequestCharge));
+                graphResult.RequestCharge,
+                graphResult.Statistics));
             samples.Add(graphResult.Sample);
         }
 
@@ -122,46 +125,32 @@ public sealed class GremlinExportService
         string graphName,
         LtrOptions options,
         string workRoot,
+        JsonObject containerMetadata,
         CancellationToken cancellationToken)
     {
-        var server = new GremlinServer(
+        using var client = GremlinQueryExecutor.CreateClient(
             target.DataEndpoint.Host,
-            443,
-            enableSsl: true,
-            username: $"/dbs/{target.DatabaseName}/colls/{graphName}",
-            password: key);
-        using var client = new GremlinClient(
-            server,
-            new GraphSON2Reader(),
-            new GraphSON2Writer(),
-            GremlinClient.GraphSON2MimeType,
-            new ConnectionPoolSettings { PoolSize = 1 });
+            target.DatabaseName, graphName, key);
 
-        var vertices = await ExportTraversalAsync(
-            client,
-            "g.V()",
-            target,
-            graphName,
-            "vertices",
-            workRoot,
-            cancellationToken);
-        var edges = await ExportTraversalAsync(
-            client,
-            "g.E()",
-            target,
-            graphName,
-            "edges",
-            workRoot,
-            cancellationToken);
+        var partitionKeyProperty = GremlinRecoveryFormat.PartitionKeyProperty(
+            containerMetadata);
+        var vertices = await pagedExporter.ExportVerticesAsync(
+            client, partitionKeyProperty, target.DatabaseName, graphName,
+            workRoot, cancellationToken);
+        var edges = await pagedExporter.ExportEdgesAsync(
+            client, partitionKeyProperty, target.DatabaseName, graphName,
+            workRoot, cancellationToken);
         var sampleRows = await SubmitWithRetryAsync<Dictionary<string, object>>(
             client, $"g.V().limit({Math.Max(1, options.SampleQueryCount)})", cancellationToken);
-        var itemCount = vertices.ItemCount + edges.ItemCount;
+        var vertexCount = vertices.ItemCount;
+        var edgeCount = edges.ItemCount;
+        var itemCount = vertexCount + edgeCount;
         var samplePassed = itemCount == 0 ? sampleRows.Count == 0 : sampleRows.Count > 0;
         logger.Information(
             "Completed Gremlin full export for {Database}/{Graph}: {Vertices} vertices and {Edges} edges",
             target.DatabaseName, graphName, vertices.ItemCount, edges.ItemCount);
         return new GremlinGraphExportResult(
-            [vertices, edges],
+            [.. vertices.Files, .. edges.Files],
             itemCount,
             new SampleQueryValidation(
                 target.DatabaseName,
@@ -172,134 +161,24 @@ public sealed class GremlinExportService
                 samplePassed),
             vertices.RequestCharge +
                 edges.RequestCharge +
-                ReadRequestCharge(sampleRows));
+                ReadRequestCharge(sampleRows),
+            new GremlinRecoveryStatistics(
+                vertexCount,
+                edgeCount,
+                vertices.LabelCounts.ToDictionary(
+                    entry => entry.Key, entry => entry.Value, StringComparer.Ordinal),
+                edges.LabelCounts.ToDictionary(
+                    entry => entry.Key, entry => entry.Value, StringComparer.Ordinal)));
     }
 
-    private async Task<LocalRecoveryFile> ExportTraversalAsync(
+    private Task<ResultSet<T>> SubmitWithRetryAsync<T>(
         GremlinClient client,
         string query,
-        LtrTarget target,
-        string graphName,
-        string kind,
-        string workRoot,
-        CancellationToken cancellationToken)
-    {
-        var relativePath = $"data/{target.DatabaseName}/{graphName}/{kind}.json.gz";
-        var localPath = Path.Combine(workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
-        var rows = await SubmitWithRetryAsync<Dictionary<string, object>>(
-            client, query, cancellationToken);
-        var lines = rows.Select(row => JsonSerializer.Serialize(row, JsonOptions)).ToArray();
-        await GzipJsonLines.WriteAsync(localPath, lines, cancellationToken);
-        var count = lines.LongLength;
-        var info = new FileInfo(localPath);
-        var hash = await FileIntegrity.ComputeSha256Async(localPath, cancellationToken);
-        logger.Information(
-            "Exported Gremlin {Kind} for {Database}/{Graph}: {Items} items, sha256={Sha256}",
-            kind, target.DatabaseName, graphName, count, hash);
-        return new LocalRecoveryFile(
-            relativePath, localPath, count, info.Length, hash, ReadRequestCharge(rows));
-    }
+        CancellationToken cancellationToken) =>
+        queryExecutor.SubmitAsync<T>(client, query, cancellationToken);
 
-    private async Task<ResultSet<T>> SubmitWithRetryAsync<T>(
-        GremlinClient client,
-        string query,
-        CancellationToken cancellationToken)
-    {
-        const int maxAttempts = 7;
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                var result = await client.SubmitAsync<T>(query).WaitAsync(
-                    TimeSpan.FromSeconds(60), cancellationToken);
-                await throttle.AcquireAsync(ReadRequestCharge(result), cancellationToken);
-                return result;
-            }
-            catch (ResponseException error) when (attempt < maxAttempts && IsTransient(error))
-            {
-                var delay = GetRetryDelay(error, attempt);
-                logger.Warning(error,
-                    "Gremlin 429/timeout; retry {Attempt}/{Maximum} in {DelayMs:F0} ms. Status={Status}",
-                    attempt, maxAttempts - 1, delay.TotalMilliseconds, error.StatusCode);
-                await Task.Delay(delay, cancellationToken);
-            }
-            catch (TimeoutException) when (attempt < maxAttempts)
-            {
-                var delay = TimeSpan.FromMilliseconds(Math.Min(
-                    250 * Math.Pow(2, attempt - 1), 30_000));
-                logger.Warning(
-                    "Gremlin timed out; retry {Attempt}/{Maximum} in {DelayMs:F0} ms",
-                    attempt, maxAttempts - 1, delay.TotalMilliseconds);
-                await Task.Delay(delay, cancellationToken);
-            }
-        }
-    }
-
-    private static bool IsTransient(ResponseException error)
-    {
-        if ((int)error.StatusCode == 429 ||
-            error.StatusCode.ToString().Contains("Timeout", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-        var text = string.Join(
-            " ",
-            error.StatusAttributes.Select(attribute => $"{attribute.Key}={attribute.Value}")) +
-            " " + error.Message;
-        return text.Contains("429", StringComparison.Ordinal) ||
-               text.Contains("TooManyRequests", StringComparison.OrdinalIgnoreCase) ||
-               text.Contains("RequestRateTooLarge", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static TimeSpan GetRetryDelay(ResponseException error, int attempt)
-    {
-        var retryAfter = error.StatusAttributes
-            .FirstOrDefault(attribute =>
-                attribute.Key.Contains("retry", StringComparison.OrdinalIgnoreCase) &&
-                attribute.Key.Contains("ms", StringComparison.OrdinalIgnoreCase))
-            .Value;
-        if (double.TryParse(
-                Convert.ToString(retryAfter, CultureInfo.InvariantCulture),
-                NumberStyles.Float,
-                CultureInfo.InvariantCulture,
-                out var milliseconds) &&
-            double.IsFinite(milliseconds) &&
-            milliseconds is >= 0 and <= 30_000)
-        {
-            return TimeSpan.FromMilliseconds(milliseconds);
-        }
-        if (retryAfter is not null)
-        {
-            throw new InvalidDataException(
-                "Gremlin returned an invalid or excessive retry-after value.", error);
-        }
-        return TimeSpan.FromMilliseconds(Math.Min(250 * Math.Pow(2, attempt - 1), 30_000));
-    }
-
-    private static double ReadRequestCharge<T>(ResultSet<T> result)
-    {
-        var value = result.StatusAttributes
-            .FirstOrDefault(attribute =>
-                attribute.Key.Equals("x-ms-request-charge", StringComparison.OrdinalIgnoreCase))
-            .Value;
-        if (value is null)
-        {
-            return 0;
-        }
-        if (!double.TryParse(
-            Convert.ToString(value, CultureInfo.InvariantCulture),
-            NumberStyles.Float,
-            CultureInfo.InvariantCulture,
-            out var charge) ||
-            !double.IsFinite(charge) ||
-            charge < 0)
-        {
-            throw new InvalidDataException(
-                $"Gremlin returned an invalid x-ms-request-charge value: {value}.");
-        }
-        return charge;
-    }
+    private static double ReadRequestCharge<T>(ResultSet<T> result) =>
+        GremlinQueryExecutor.ReadRequestCharge(result);
 
     private static void WriteJsonFile(string workRoot, string relativePath, JsonNode node)
     {
@@ -320,4 +199,5 @@ public sealed record GremlinGraphExportResult(
     LocalRecoveryFile[] Files,
     long ItemCount,
     SampleQueryValidation Sample,
-    double RequestCharge);
+    double RequestCharge,
+    GremlinRecoveryStatistics Statistics);

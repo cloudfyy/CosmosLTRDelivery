@@ -5,12 +5,8 @@ namespace CosmosLab.LTRTool;
 
 public sealed class LtrTargetResolver
 {
-    private static readonly Regex AccountNamePattern =
-        new("^[a-z0-9-]{3,44}$", RegexOptions.CultureInvariant);
     private static readonly Regex StorageAccountNamePattern =
         new("^[a-z0-9]{3,24}$", RegexOptions.CultureInvariant);
-    private static readonly Regex BlobContainerNamePattern =
-        new("^[a-z0-9](?!.*--)[a-z0-9-]{1,61}[a-z0-9]$", RegexOptions.CultureInvariant);
 
     public TargetResolution Resolve(
         LtrOptions options,
@@ -28,11 +24,9 @@ public sealed class LtrTargetResolver
         {
             throw new ArgumentException("Managed identity client ID must be a GUID.");
         }
-        if (options.StorageContainerName is not null &&
-            !BlobContainerNamePattern.IsMatch(options.StorageContainerName))
+        if (options.StorageContainerName is not null)
         {
-            throw new ArgumentException(
-                "Storage container name must be 3-63 lowercase letters, digits, or hyphens without consecutive hyphens.");
+            LabConfiguration.ValidateBlobContainerName(options.StorageContainerName);
         }
 
         var targets = new List<LtrTarget>();
@@ -322,11 +316,7 @@ public sealed class LtrTargetResolver
                 $"{apiName} backup requires --storage-container or a configured " +
                 $"{apiName} storage container.");
         }
-        if (!BlobContainerNamePattern.IsMatch(result))
-        {
-            throw new ArgumentException(
-                "Storage container name must be 3-63 lowercase letters, digits, or hyphens.");
-        }
+        LabConfiguration.ValidateBlobContainerName(result);
         if (configuredContainers is { Length: > 0 } &&
             !configuredContainers.Contains(result, StringComparer.Ordinal))
         {
@@ -345,14 +335,8 @@ public sealed class LtrTargetResolver
         return new Uri($"https://{accountName}.{blobSuffix}/");
     }
 
-    private static void ValidateAccountName(string accountName)
-    {
-        if (!AccountNamePattern.IsMatch(accountName))
-        {
-            throw new ArgumentException(
-                "Cosmos account name must be lowercase letters, digits, or hyphens.");
-        }
-    }
+    private static void ValidateAccountName(string accountName) =>
+        LabConfiguration.ValidateCosmosAccountName(accountName);
 }
 
 public sealed record TargetResolution(

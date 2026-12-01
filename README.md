@@ -5,7 +5,8 @@
 This package installs the Cosmos DB Long-Term Retention Tool (`LTRTool`) and an
 Azure Automation PowerShell 7.2 runbook on an existing environment. It does not
 create or modify a Cosmos DB account, Storage account, Virtual Network, private
-endpoint, Automation Account, or Hybrid Runbook Worker. Restore is not included.
+endpoint, Automation Account, or Hybrid Runbook Worker. Read-only restore planning
+is available; actual restore execution is not yet included.
 
 The package supports:
 
@@ -13,10 +14,13 @@ The package supports:
 - Azure Cosmos DB for Gremlin.
 - A monthly full export to an existing Blob container.
 - GZIP JSON Lines data files.
+- Schema-v2 Gremlin exports with explicit endpoint partition keys and 500-row
+  compressed parts for vertices and edges.
 - Account, database, container, and graph metadata.
 - SHA-256 checksums, item counts, sampled query validation, and a manifest.
 - A `STAGING` to `COMPLETED` publication sequence.
 - Read-only inventory of completed monthly Recovery Sets.
+- Read-only restore planning for pre-created NoSQL and Gremlin targets.
 - 13-month completed-set retention by default.
 - Optional read-access geo-redundant (`RA-GRS`/`RA-GZRS`) Region B validation.
 
@@ -35,7 +39,7 @@ The generated ZIP contains:
 | `automation/CosmosLtrRunbook/` | Embedded wrapper module for process launch and structured logs. |
 | `automation/Publish-CosmosRunbooks.ps1` | Generates, validates, publishes, and verifies the standalone Runbook. |
 | `automation/Start-CosmosBackup.ps1` | Starts a parameterized Runbook job on a Hybrid Worker. |
-| `config/` | NoSQL and Gremlin configuration examples. |
+| `config/` | NoSQL and Gremlin export and restore-plan configuration examples. |
 | `rbac/Grant-CosmosLTRPermissions.ps1` | Idempotent data-plane, metadata-read, and Storage role setup. |
 | `worker/Install-CosmosLTRTool.sh` | Installs a prepared publish output and configuration on Linux. |
 | `package.json` | Build metadata. |
@@ -532,8 +536,63 @@ cosmos-ltr/<account>/<yyyy-mm>/
   status/COMPLETED
 ```
 
+For a Gremlin schema-v2 Recovery Set, the data layout is:
+
+```text
+cosmos-ltr/<account>/<yyyy-mm>/
+  manifest.json
+  checksums.json
+  metadata/
+    account.json
+    databases.json
+    containers/<graph>.json
+  data/<database>/<graph>/
+    vertices/part-00001.json.gz
+    vertices/part-00002.json.gz
+    edges/part-00001.json.gz
+    edges/part-00002.json.gz
+  status/COMPLETED
+```
+
+Each schema-v2 vertex record contains `schemaVersion`, `type`, `id`, `label`,
+`partitionKey`, and the complete wire-format `properties` object. Each edge
+record contains `schemaVersion`, `type`, `id`, `label`, `properties`, and
+explicit `outVertex`/`inVertex` objects. Each endpoint carries its own `id`,
+`label`, and `partitionKey`; endpoint ambiguity is not reconstructed from an
+ID alone.
+
+The Gremlin exporter requests at most 500 vertices or edges per traversal page,
+normalizes and writes each page to a separate GZIP part, then requests the next
+page. It does not retain the full graph in process memory. The manifest records
+total vertex/edge counts and per-label counts.
+
 Repeat execution in the same month verifies and reuses the existing `COMPLETED`
 Recovery Set. It does not overwrite it.
+
+### 11.1 Gremlin monthly PITR workflow status
+
+The current export implementation is not yet the complete temporary-account
+PITR workflow from the design brief:
+
+| Design requirement | Current implementation |
+| --- | --- |
+| Monthly `T` and validate that `T` is restorable | Not implemented. |
+| Restore native PITR to a temporary Gremlin account at `T` | Not implemented. The exporter reads the configured account directly. |
+| Isolate the temporary account and freeze the dataset | Operator responsibility; no orchestration or account-isolation proof is generated. |
+| Export account/database/graph metadata | Implemented. |
+| Paged compressed vertex export | Implemented in schema v2 as 500-row GZIP parts. |
+| Parallel export by partition/range | Not implemented; v2 pages are currently exported sequentially. |
+| Paged edge export with complete endpoints | Implemented in schema v2 with `outVertex`/`inVertex` identities and partition keys. |
+| Manifest/checksums and vertex/edge label counts | Implemented. |
+| Graph-integrity and critical traversal validation | Restore planning validates endpoint integrity, but export-time `graph-integrity.json` is not implemented. |
+| Region B validation | Implemented as RA-GRS/RA-GZRS read-endpoint verification, not an explicit secondary-copy operation managed by this tool. |
+| Delete temporary PITR account after Region B validation | Not implemented. |
+| 13-month retention | Implemented for completed primary Recovery Sets. |
+
+Because the PITR temporary-account stage is absent, v2 pagination is bounded and
+recoverable, but a live source account does not provide a fixed monthly snapshot
+or transactional graph cut. Do not describe the resulting set as a guaranteed
+point-in-time Gremlin recovery point until that orchestration exists.
 
 ## 12. Verify Recovery Sets
 
@@ -594,6 +653,8 @@ Gremlin export:
 - Applies the same token bucket.
 - Retries transient/429 responses with `Retry-After` when valid and exponential
   backoff otherwise.
+- Uses bounded 500-row `range` pages and streams each page to its own GZIP part.
+- Extracts both edge endpoints with labels and partition keys.
 
 ARM metadata reads:
 
@@ -627,14 +688,127 @@ ARM metadata reads:
 | 429s or slow export | Lower `MaxRuPerSecond` and `Parallelism`; confirm `Retry-After` is not missing. |
 | Same-month rerun does not create a new set | Expected: the existing completed set is revalidated and reused. |
 
-## 17. Not included
+## 17. Read-only restore planning
+
+The `restore` command currently implements **Plan only**. It does not create
+databases/containers, write or delete target data, change policies/throughput,
+modify backup blobs, or execute an overwrite. `--mode Apply` is rejected before
+configuration loading or Azure access. There is no restore Automation Runbook
+yet; run the command directly on the prepared worker.
+
+### 17.1 Configuration
+
+Copy [restore.nosql.example.json](config/restore.nosql.example.json) or
+[restore.gremlin.example.json](config/restore.gremlin.example.json) to a local
+restore configuration and replace every placeholder. Set the managed identity
+client ID to `null` to use the normal credential chain without selecting a
+user-assigned identity.
+
+This is a **separate configuration contract** from the export configuration:
+
+| Setting | Meaning |
+| --- | --- |
+| `source.blobEndpoint`, `source.container` | Read-only access to the existing backup Blob container. |
+| `source.account`, `source.month` | Select `cosmos-ltr/<account>/<yyyy-mm>/`; the completed manifest determines the API. |
+| `target.accountResourceId`, `target.database` | Existing target account and database in the same Azure cloud. This stage requires a different account from the source. |
+| `target.containers` | Explicit source-container-to-target-container or source-graph-to-target-graph mappings. Only mapped resources are planned; ambiguous source names across databases are blocked. |
+| `writeMode` | `CreateOnly` requires an empty target. `Upsert` records explicit future whole-record replacement intent and permits planning a nonempty target; it does not execute writes or simulate every item conflict. |
+| `workingDirectory` | Local restore cache, disk-backed identity index, and JSON plan root. Defaults to `cosmos-ltr-restore` under the OS temporary directory. |
+| `maxRuPerSecond` | Budget for target data-read preflight, using the existing request-charge throttle. |
+
+Target databases and containers/graphs must already exist. Planning checks
+partition-key paths/kind/version, unique-key policy, and default TTL; indexing
+differences are warnings and are never changed automatically. Actual restore
+execution will require a fresh preflight because target state can change.
+
+### 17.2 Permissions and storage
+
+Use the existing private endpoints/DNS and a dedicated managed identity:
+
+- Backup Blob container: `Storage Blob Data Reader`.
+- Target NoSQL: data-plane read access (for example `Cosmos DB Built-in Data
+  Reader`) plus the ARM metadata/throughput read permissions used by the existing
+  metadata reader.
+- Target Gremlin: ARM account/database/graph/throughput reads and
+  `Microsoft.DocumentDB/databaseAccounts/readonlykeys/action`. The planner
+  obtains a read-only key in memory and only issues read traversals.
+
+Planning does not need target data-write or schema-write permissions, and it
+does not validate that future execution write permissions have been granted.
+
+The plan downloads and verifies the entire selected monthly Recovery Set, even
+when only some resources are mapped. Allow space for the downloaded files and
+the SQLite identity index. NoSQL documents and Gremlin identities are inspected
+using streaming GZIP reads and a disk-backed index rather than loading all
+records into memory.
+
+The cache contains backup data and identifiers. Restrict its parent-directory
+ACL on Windows; new per-plan directories use owner-only permissions on Linux.
+Files are retained after success, failure, or cancellation for inspection.
+Review and remove the specific per-plan cache when it is no longer needed.
+
+### 17.3 Run and inspect
+
+```bash
+dotnet /opt/cosmos-ltr/publish/LTRTool/LTRTool.dll restore \
+  --config /opt/cosmos-ltr/restore.json \
+  --mode Plan
+```
+
+The command prints the JSON plan and saves
+`<workingDirectory>/restore-<timestamp>-<id>/plan.json`. The report includes the
+source manifest SHA-256, source/target bindings, record counts, metadata checks,
+warnings/errors, and `dataWritten: false`.
+
+- Exit `0`: `Ready` means this read-only preflight passed, **not** that data was
+  restored or that execution is available.
+- Exit `2`: `Blocked` or invalid command arguments.
+- Exit `1`: failed operation, such as a missing/corrupt backup or denied access.
+- Exit `130`: cancelled; the staging cache is retained.
+
+Structured Serilog events include `restoreId`, stage, file progress, counts, and
+failure reasons. They go to the existing console sink, not a local log file or
+Blob. The JSON plan is a local audit report, not a runtime-log sink.
+
+### 17.4 Format limits and next phase
+
+- Only schema-v2 completed Recovery Sets are accepted. Schema v1 is rejected;
+  missing completion
+  markers, checksum coverage gaps, size/hash/count mismatches, unsafe paths,
+  and unknown payload formats are rejected.
+- NoSQL planning validates full-export records and Change Feed overlays by
+  `id` and partition-key values. LatestVersion does not capture deletes, so the
+  result is not an exact point-in-time recovery guarantee.
+- Gremlin planning accepts only schema-v2 part files. It validates all vertices
+  before edges, vertex/edge label counts, endpoint partition keys, and endpoint
+  references. Missing, duplicate, or contradictory identities and unsupported
+  wire shapes are blocked rather than guessed.
+- Expiring TTL data is blocked until an explicit preservation/reset policy is
+  designed. Unsupported partition-path syntax is also blocked.
+- Upsert execution, field-level merge semantics, target concurrency control,
+  resumable writes, post-write verification, and restore Automation orchestration
+  remain for the execution phase. Extra target data will not be implicitly deleted.
+
+Local regression checks (no Azure resources are contacted):
+
+```powershell
+Set-Location .\tool\source
+dotnet test .\LTRTool.Tests\LTRTool.Tests.csproj --configuration Release
+```
+
+The existing `tests/WorkingDirectory.Tests.ps1` checks can also be run with
+Pester after building Release; they require PowerShell 7.6 to load .NET 10 assemblies.
+
+## 18. Not included
 
 - Provisioning Cosmos DB, Storage, Automation, VM, VNet, or private endpoints.
-- Restore from Recovery Sets.
+- Actual restore writes from Recovery Sets (only read-only planning is implemented).
 - Continuous incremental backup.
 - NoSQL All Versions and Deletes Change Feed.
 - Rehydration of Archive-tier data.
 - Recovery of networking, RBAC, or VM state.
+- Gremlin PITR orchestration, temporary-account creation/isolation/deletion, and
+  a guaranteed transactional graph cut.
 
 Cosmos DB native continuous backup/PITR remains a separate recovery mechanism and
 is not replaced by this logical Recovery Set format.
