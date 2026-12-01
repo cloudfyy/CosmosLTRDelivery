@@ -54,6 +54,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module CosmosLtrRunbook -ErrorAction Stop
+$workingDirectorySpecified = $PSBoundParameters.ContainsKey('WorkingDirectory')
 $invokeParameters = @{
     Api = $Api
     SubscriptionId = $SubscriptionId
@@ -101,6 +102,12 @@ if (-not [string]::IsNullOrWhiteSpace($OptionsJson)) {
             throw "Unknown LTR job option '$($entry.Key)'."
         }
         $invokeParameters[[string] $entry.Key] = $entry.Value
+        if ($entry.Key -eq 'WorkingDirectory') {
+            $workingDirectorySpecified = $true
+        }
     }
+}
+if (-not $workingDirectorySpecified) {
+    $null = $invokeParameters.Remove('WorkingDirectory')
 }
 Invoke-CosmosLtrExport @invokeParameters

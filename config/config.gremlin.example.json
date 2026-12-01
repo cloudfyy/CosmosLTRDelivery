@@ -19,6 +19,7 @@
   "backup": {
     "managedIdentityClientId": "USER_ASSIGNED_IDENTITY_CLIENT_ID",
     "retentionMonths": 13,
+    "workingDirectory": "/mnt/cosmos-ltr",
     "gremlinContainer": "BACKUP_CONTAINER"
   }
 }

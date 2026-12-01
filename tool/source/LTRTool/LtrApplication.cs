@@ -23,6 +23,7 @@ public sealed class LtrApplication : IAsyncDisposable
         var cloud = runtime.Cloud;
         var resolution = runtime.Resolution;
         var credential = runtime.Credential;
+        var workingDirectory = runtime.WorkingDirectory;
         var throttle = new RequestChargeThrottle(options.MaxRuPerSecond);
         var metadata = new CosmosMetadataService(
             new ArmThroughputMetadataService(cloud, credential, logger),
@@ -32,7 +33,7 @@ public sealed class LtrApplication : IAsyncDisposable
         var finalizer = new RecoverySetFinalizer(logger);
         var results = new List<LtrExportResult>();
 
-        Directory.CreateDirectory(options.WorkingDirectory);
+        Directory.CreateDirectory(workingDirectory);
         foreach (var target in resolution.Targets)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -62,7 +63,7 @@ public sealed class LtrApplication : IAsyncDisposable
                 continue;
             }
             var targetWorkRoot = Path.Combine(
-                options.WorkingDirectory,
+                workingDirectory,
                 $"ltr-{DateTimeOffset.UtcNow:yyyyMMddTHHmmssZ}-{Guid.NewGuid():N}",
                 target.AccountName);
             Directory.CreateDirectory(targetWorkRoot);
@@ -71,9 +72,10 @@ public sealed class LtrApplication : IAsyncDisposable
             {
                 logger.Information(
                     "Starting LTR full export. Account={Account} Api={Api} Database={Database} " +
-                    "Containers={Containers} Parallelism={Parallelism} MaxRuPerSecond={MaxRuPerSecond}",
+                    "Containers={Containers} Parallelism={Parallelism} MaxRuPerSecond={MaxRuPerSecond} " +
+                    "WorkingDirectory={WorkingDirectory}",
                     target.AccountName, target.Api, target.DatabaseName,
-                    target.Resources, options.Parallelism, options.MaxRuPerSecond);
+                    target.Resources, options.Parallelism, options.MaxRuPerSecond, workingDirectory);
                 export = target.Api switch
                 {
                     LtrApi.NoSql => await noSqlExporter.ExportAsync(
@@ -143,7 +145,8 @@ public sealed class LtrApplication : IAsyncDisposable
         var resolution = new LtrTargetResolver().Resolve(options, configuration);
         var credential = cloud.CreateCredential(
             options.ManagedIdentityClientId ?? configuration.Backup?.ManagedIdentityClientId);
-        return new LtrRuntimeContext(cloud, resolution, credential);
+        return new LtrRuntimeContext(
+            cloud, resolution, credential, options.ResolveWorkingDirectory(configuration));
     }
 
     public ValueTask DisposeAsync()
@@ -162,4 +165,5 @@ public sealed record LtrApplicationResult(
 public sealed record LtrRuntimeContext(
     CloudEnvironment Cloud,
     TargetResolution Resolution,
-    TokenCredential Credential);
+    TokenCredential Credential,
+    string WorkingDirectory);

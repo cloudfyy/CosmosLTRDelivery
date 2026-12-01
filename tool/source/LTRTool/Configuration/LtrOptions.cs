@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using CosmosLab.Common;
 
 namespace CosmosLab.LTRTool;
 
@@ -35,7 +36,7 @@ public sealed record LtrOptions(
     string? ManagedIdentityClientId,
     string? BackupId,
     string? BackupMonth,
-    string WorkingDirectory,
+    string? WorkingDirectory,
     int Parallelism,
     double MaxRuPerSecond,
     int RetentionMonths,
@@ -65,6 +66,13 @@ public sealed record LtrOptions(
         };
 
         var cloudName = Resolve(values, "--cloud", "COSMOS_LTR_CLOUD", "AzureChinaCloud");
+        var workingDirectory = values.Remove("--working-directory", out var directoryArgument)
+            ? directoryArgument
+            : Environment.GetEnvironmentVariable("COSMOS_LTR_WORKING_DIRECTORY");
+        if (workingDirectory is not null && string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            throw new ArgumentException("--working-directory cannot be empty.");
+        }
         var options = new LtrOptions(
             parsedCommand,
             ParseApi(Resolve(values, "--api", "COSMOS_LTR_API", "Both")),
@@ -84,8 +92,7 @@ public sealed record LtrOptions(
             ResolveOptional(values, "--managed-identity-client-id", "COSMOS_LTR_MANAGED_IDENTITY_CLIENT_ID"),
             ResolveOptional(values, "--backup-id", "COSMOS_LTR_BACKUP_ID"),
             ResolveOptional(values, "--month", "COSMOS_LTR_MONTH"),
-            ResolveRequired(values, "--working-directory", "COSMOS_LTR_WORKING_DIRECTORY",
-                Path.Combine(Path.GetTempPath(), "cosmos-ltr")),
+            workingDirectory,
             ParseInt(values, "--parallelism", "COSMOS_LTR_PARALLELISM", 4, 1, 64),
             ParseDouble(values, "--max-ru-per-second", "COSMOS_LTR_MAX_RU_PER_SECOND", 200, 1, 1_000_000),
             ParseInt(values, "--retention-months", "COSMOS_LTR_RETENTION_MONTHS", 13, 1, 120),
@@ -145,6 +152,11 @@ public sealed record LtrOptions(
         return options;
     }
 
+    public string ResolveWorkingDirectory(LtrConfiguration configuration) =>
+        WorkingDirectory ??
+        configuration.Backup?.WorkingDirectory ??
+        Path.Combine(Path.GetTempPath(), "cosmos-ltr");
+
     public static string Usage => """
 LTRTool export|inventory
   --config FILE
@@ -167,6 +179,10 @@ LTRTool export|inventory
 Environment equivalents use COSMOS_LTR_* names, for example:
 COSMOS_LTR_ACCOUNT_NAME, COSMOS_LTR_SUBSCRIPTION_ID,
 COSMOS_LTR_RESOURCE_GROUP, COSMOS_LTR_STORAGE_BLOB_ENDPOINT.
+
+Working directory precedence: --working-directory,
+COSMOS_LTR_WORKING_DIRECTORY, backup.workingDirectory in --config,
+then the OS temporary directory's cosmos-ltr subdirectory.
 """;
 
     private static Dictionary<string, string> ParseArguments(string[] arguments)

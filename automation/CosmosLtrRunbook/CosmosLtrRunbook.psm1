@@ -87,6 +87,31 @@ function Invoke-CosmosLtrExport {
         throw "LTRTool application was not found: $ApplicationPath"
     }
 
+    if (-not $PSBoundParameters.ContainsKey('WorkingDirectory')) {
+        $environmentDirectory = [Environment]::GetEnvironmentVariable(
+            'COSMOS_LTR_WORKING_DIRECTORY')
+        if ($null -ne $environmentDirectory) {
+            $WorkingDirectory = $environmentDirectory
+        }
+        else {
+            $configuration = Get-Content -LiteralPath $ConfigurationPath -Raw |
+                ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $configuration) {
+                throw 'Cosmos configuration must be a JSON object.'
+            }
+            $backupProperty = $configuration.PSObject.Properties['backup']
+            if ($null -ne $backupProperty -and $null -ne $backupProperty.Value) {
+                $directoryProperty = $backupProperty.Value.PSObject.Properties['workingDirectory']
+                if ($null -ne $directoryProperty -and $null -ne $directoryProperty.Value) {
+                    $WorkingDirectory = [string] $directoryProperty.Value
+                }
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+        throw 'WorkingDirectory cannot be empty.'
+    }
+
     $arguments = [System.Collections.Generic.List[string]]::new()
     $arguments.AddRange([string[]] @(
         $ApplicationPath,

@@ -24,7 +24,8 @@ public sealed record LtrBackupSettings(
     string? ManagedIdentityClientId = null,
     int RetentionMonths = 13,
     string? NoSqlContainer = null,
-    string? GremlinContainer = null);
+    string? GremlinContainer = null,
+    string? WorkingDirectory = null);
 
 public sealed record LtrConfiguration(
     string CloudName,
@@ -109,6 +110,12 @@ public sealed record LtrConfiguration(
             {
                 throw new ArgumentException(
                     "Backup retentionMonths must be from 1 to 120.");
+            }
+            if (Backup.WorkingDirectory is not null &&
+                string.IsNullOrWhiteSpace(Backup.WorkingDirectory))
+            {
+                throw new ArgumentException(
+                    "Backup workingDirectory cannot be empty when provided.");
             }
             if (!string.IsNullOrWhiteSpace(Backup.NoSqlContainer))
             {

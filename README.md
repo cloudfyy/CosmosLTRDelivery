@@ -98,8 +98,9 @@ and [Dasv5-series](https://learn.microsoft.com/azure/virtual-machines/sizes/gene
 
 Use an x86-64 Linux VM with an OS disk of at least 64 GiB. A separate managed data
 disk is strongly recommended for production. Mount it to a persistent path and
-pass that path as `WorkingDirectory`, for example `/mnt/cosmos-ltr`. Do not rely
-on an ephemeral VM temporary disk.
+configure that path as `backup.workingDirectory`, for example `/mnt/cosmos-ltr`.
+Use the Runbook's `WorkingDirectory` parameter only for a per-job override.
+Do not rely on an ephemeral VM temporary disk.
 
 Working-disk capacity:
 
@@ -233,9 +234,10 @@ Installing it introduces another credential/client surface without a runtime
 requirement in this implementation.
 
 Pass the actual executable paths through `DotNetPath`, `ApplicationPath`, and
-`ConfigurationPath` when starting the job. Also pass the managed data-disk mount
-through `WorkingDirectory`. The tool's default paths are examples and should not
-be assumed on a new worker.
+`ConfigurationPath` when starting the job. Configure the managed data-disk mount
+in `backup.workingDirectory`, or override it through `WorkingDirectory` for an
+individual job. The tool's default paths are examples and should not be assumed
+on a new worker.
 
 ## 5. Identity and permission matrix
 
@@ -365,6 +367,7 @@ NoSQL minimum:
   "backup": {
     "managedIdentityClientId": "00000000-0000-0000-0000-000000000000",
     "retentionMonths": 13,
+    "workingDirectory": "/mnt/cosmos-ltr",
     "noSqlContainer": "ltr-backups"
   }
 }
@@ -375,6 +378,22 @@ Gremlin uses `gremlin.accountResourceId`, `gremlin.hostname`, `database`, and
 
 The examples default to `AzureChinaCloud`. Use `AzureCloud` only when the target
 environment is in global Azure, and replace all endpoint suffixes accordingly.
+
+`backup.workingDirectory` is the worker's local backup staging root, not the Blob
+destination. Use an absolute path on the managed data disk and grant the Runbook
+execution account write access. Both NoSQL and Gremlin use this setting.
+
+Working-directory precedence, highest first:
+
+1. Runbook `WorkingDirectory` / `OptionsJson.WorkingDirectory`, or the direct CLI
+   option `--working-directory`.
+2. The worker process environment variable `COSMOS_LTR_WORKING_DIRECTORY`.
+3. `backup.workingDirectory` in the configuration file.
+4. The existing default: `/var/tmp/cosmos-ltr` through the Runbook, or the OS
+   temporary directory's `cosmos-ltr` subdirectory when running LTRTool directly.
+
+Omitting the setting or setting it to `null` retains the fallback behavior;
+empty or whitespace-only values are rejected.
 
 Set `replicaBlobEndpoint` only when the Storage account supports read access to
 secondary (`RAGRS` or `RAGZRS`) and the worker can resolve/access the secondary
@@ -491,11 +510,13 @@ Example for a NoSQL-only deployment:
   -ConfigurationPath '/opt/cosmos-ltr/config.json' `
   -DotNetPath '/usr/bin/dotnet' `
   -ApplicationPath '/opt/cosmos-ltr/publish/LTRTool/LTRTool.dll' `
-  -WorkingDirectory '/mnt/cosmos-ltr' `
   -ReplicaRequired $false `
   -Wait `
   -Confirm:$false
 ```
+
+This example uses `backup.workingDirectory` from the worker configuration.
+Add `-WorkingDirectory '/mnt/another-disk/cosmos-ltr'` for a per-job override.
 
 For Gremlin, use `-Api Gremlin` and `-GremlinGraphs 'graph-a,graph-b'`.
 
