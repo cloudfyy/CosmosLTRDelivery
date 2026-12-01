@@ -45,6 +45,9 @@ param(
 
     [ValidateNotNullOrEmpty()]
     [string] $ApplicationPath = '/opt/cosmos-ltr/publish/LTRTool/LTRTool.dll',
+
+    [ValidateNotNullOrEmpty()]
+    [string] $WorkingDirectory = '/var/tmp/cosmos-ltr',
     [ValidateRange(1, 600)]
     [int] $TimeoutMinutes = 120
 )
@@ -76,6 +79,7 @@ $invokeParameters = @{
     ConfigurationPath = $ConfigurationPath
     DotNetPath = $DotNetPath
     ApplicationPath = $ApplicationPath
+    WorkingDirectory = $WorkingDirectory
     TimeoutMinutes = $TimeoutMinutes
 }
 if (-not [string]::IsNullOrWhiteSpace($OptionsJson)) {

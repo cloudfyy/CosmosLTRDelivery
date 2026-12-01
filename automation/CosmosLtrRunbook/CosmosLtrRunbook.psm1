@@ -70,6 +70,8 @@ function Invoke-CosmosLtrExport {
         [string] $DotNetPath = '/usr/bin/dotnet',
         [ValidateNotNullOrEmpty()]
         [string] $ApplicationPath = '/opt/cosmos-ltr/publish/LTRTool/LTRTool.dll',
+        [ValidateNotNullOrEmpty()]
+        [string] $WorkingDirectory = '/var/tmp/cosmos-ltr',
         [ValidateRange(1, 600)]
         [int] $TimeoutMinutes = 120
     )
@@ -96,7 +98,8 @@ function Invoke-CosmosLtrExport {
         '--retention-months', $RetentionMonths.ToString([Globalization.CultureInfo]::InvariantCulture),
         '--change-feed-catch-up-seconds', $ChangeFeedCatchUpSeconds.ToString([Globalization.CultureInfo]::InvariantCulture),
         '--sample-query-count', $SampleQueryCount.ToString([Globalization.CultureInfo]::InvariantCulture),
-        '--replica-required', $ReplicaRequired.ToString([Globalization.CultureInfo]::InvariantCulture)
+        '--replica-required', $ReplicaRequired.ToString([Globalization.CultureInfo]::InvariantCulture),
+        '--working-directory', $WorkingDirectory
     ))
     $pairs = @(
         @('--subscription-id', 'SubscriptionId'),
@@ -125,6 +128,7 @@ function Invoke-CosmosLtrExport {
         DatabaseName = if ($DatabaseName) { $DatabaseName } else { '(configured)' }
         BackupId = if ($BackupId) { $BackupId } else { '(generated)' }
         TimeoutMinutes = $TimeoutMinutes
+        WorkingDirectory = $WorkingDirectory
     }
 
     $startInfo = [Diagnostics.ProcessStartInfo]::new()

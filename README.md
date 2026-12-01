@@ -50,7 +50,8 @@ Provide or confirm:
 3. An existing private Blob container for Recovery Sets.
 4. An existing Azure Automation Account that supports PowerShell 7.2 Runbooks.
 5. An extension-based Hybrid Runbook Worker V2 group on a Linux VM.
-6. A user-assigned managed identity attached to that VM, or a VM system-assigned identity.
+6. A VM system-assigned managed identity enabled for Hybrid Worker registration.
+   LTRTool may use that identity or a separate user-assigned identity attached to the VM.
 7. Private network connectivity and DNS to Cosmos DB and Blob endpoints when public access is disabled.
 
 The Runbook does not execute Cosmos DB or Storage SDK code in the Automation cloud
@@ -60,49 +61,166 @@ sandbox. All SDK work runs on the Hybrid Worker.
 
 Install on each Hybrid Worker:
 
-- .NET 10 host/runtime.
-- PowerShell 7.2.
+- .NET 10.0.x host/runtime, with current servicing updates.
+- PowerShell 7.2.x for the current Runbook definition; review the lifecycle warning in section 4.2.
 - Sufficient free disk space for the staging export plus the uploaded files.
-- Outbound HTTPS to Azure Resource Manager.
+- Outbound HTTPS to Azure Resource Manager and the cloud-specific Azure Automation
+  Hybrid Worker service endpoints.
 - DNS and TCP 443 to:
   - the Cosmos NoSQL document endpoint, when using NoSQL;
   - the Cosmos Gremlin endpoint, when using Gremlin;
   - the primary Blob endpoint;
   - the secondary Blob endpoint only when Region B validation is required.
 
-Azure CLI and the Az PowerShell modules are **not required on the worker**. They are
-required only on the administrator/operator workstation that builds, publishes, or
-starts the Runbook.
+### 4.1 VM sizing
+
+The tool is an I/O and compression workload, not a database engine. It runs a
+bounded number of Feed Ranges/graph traversals in parallel, writes GZIP files to
+local staging, verifies SHA-256, and uploads the completed files.
+
+#### Recommended VM sizes
+
+| Profile | Suggested size | vCPU / RAM | Intended use |
+| --- | --- | --- | --- |
+| Test / proof of concept | `Standard_B2als_v2` or `Standard_B2as_v2` | 2 / 4 GiB or 2 / 8 GiB, respectively | Small exports, `Parallelism <= 2`, no strict completion SLA. |
+| Production default | `Standard_D4as_v5` | 4 / 16 GiB | Recommended for sustained GZIP/verification work without CPU burst-credit limits, `Parallelism 4-8`. |
+| Large or deadline-sensitive | `Standard_D8as_v5` | 8 / 32 GiB | Large accounts, many containers/Feed Ranges, `Parallelism 8-16`, tighter export-window targets. |
+
+The reference lab used `Standard_B2als_v2` and `Standard_B2s` for small-data tests
+only. `Standard_B2s` is an older Bv1 size; prefer Bsv2/Dasv5 sizes for new
+deployments. B-series VMs can exhaust CPU credits during long GZIP and checksum
+phases; use D-series when monthly exports must finish predictably.
+
+Specification references: [Basv2-series](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/basv2-series)
+and [Dasv5-series](https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dasv5-series).
+
+#### Disk requirements
+
+Use an x86-64 Linux VM with an OS disk of at least 64 GiB. A separate managed data
+disk is strongly recommended for production. Mount it to a persistent path and
+pass that path as `WorkingDirectory`, for example `/mnt/cosmos-ltr`. Do not rely
+on an ephemeral VM temporary disk.
+
+Working-disk capacity:
+
+```text
+Required staging space =
+  largest single-account compressed recovery set
+  + sealing Change Feed files
+  + verification copies
+  + 30% safety margin
+```
+
+For initial sizing before the first compression test:
+
+| Largest account logical data | Starting VM data disk |
+| --- | --- |
+| Up to 10 GiB | 128 GiB |
+| More than 10 GiB, up to 100 GiB | 256 GiB |
+| More than 100 GiB, up to 500 GiB | 512 GiB-1 TiB |
+| More than 500 GiB | Approximately 1.5-2x the logical account size, then validate with a pilot export |
+
+Use a Premium SSD class or equivalent managed disk when the export window is
+short. The default OS disk alone is not an appropriate staging design for a
+large account. LTRTool removes local staging after a successful finalization, so
+the 13-month retention copies remain in Blob Storage rather than on the VM.
+
+#### Operational requirements
+
+- one long-lived extension-based Hybrid Worker V2 VM is sufficient;
+- VMSS/autoscaling is not required for this stateful single-job workflow;
+- avoid Spot/evictable VMs for production Recovery Sets;
+- for production, keep a D-series VM running continuously, or start it before the
+  backup job and stop it only after completion;
+- region/SKU availability and vCPU quota must be checked in the customer region,
+  especially for Azure China.
+
+### 4.2 Operating system and software requirements
+
+Use **Ubuntu Server 22.04 LTS, x86-64 (`amd64`)**, with current OS security updates
+as the Linux baseline for this package. It matches the default `linux-x64`
+publish target, provides Python 3.10, and is listed by both Azure Automation
+Hybrid Worker and .NET 10. Validate the actual customer image before deployment.
+
+As of 2026-12-01, the Hybrid Worker supported-OS list does not include Ubuntu
+24.04 or 26.04, and its prerequisites exclude Python 3.11 and later. Do not select
+a newer Ubuntu release solely because .NET supports it. Other distributions and
+custom/hardened images require a separate Hybrid Worker compatibility review.
+
+> **Lifecycle warning:** PowerShell 7.2 reached upstream end of support on
+> 2024-11-08. Azure Automation still documents PowerShell 7.2 Hybrid Worker
+> compatibility, but this does not restore upstream PowerShell support.
+> The current publisher explicitly uses `PowerShell72`; review this legacy
+> dependency before production use. Migration to a supported runtime requires
+> coordinated publishing and worker changes, not just replacing `pwsh`.
+
+Azure CLI and the Az PowerShell modules are administrator-side dependencies,
+not requirements for executing this Runbook on a worker using the VM's managed
+identity.
 
 Runtime requirement matrix:
 
 | Component | Hybrid Worker VM | Administrator/operator workstation |
 | --- | --- | --- |
-| PowerShell 7.2 | Required for the Automation PowerShell 7.2 Runbook wrapper. | PowerShell 7.2+ required. |
-| .NET 10 host/runtime | Required to execute `LTRTool.dll`. | .NET 10 SDK required only when compiling source. |
-| Azure CLI (`az`) | **Not required**. `LTRTool` and the Runbook use Azure SDKs with managed identity. | Required only for `Grant-CosmosLTRPermissions.ps1`. |
-| Az PowerShell modules (`Az.Accounts`, `Az.Automation`) | **Not required**. | Required by `Publish-CosmosRunbooks.ps1` and `Start-CosmosBackup.ps1`. |
+| Operating system | Ubuntu Server 22.04 LTS x64 baseline. | A Windows or Linux version supported by the selected PowerShell and .NET tools; it need not match the worker OS. |
+| Hybrid Runbook Worker | Extension-based V2, Linux extension version **1.1.11 or later** for PowerShell 7.2. Use a currently serviced extension version and confirm registration in the worker group. | Not required. |
+| Python | OS-provided **3.10.x**, including `ctypes`, for the Hybrid Worker host. This package does not run Python runbooks. | Not required. |
+| PowerShell | **7.2.x** for the current Automation Runbook wrapper; see the lifecycle warning above. | Scripts require **7.2+**; use a currently supported PowerShell 7 release. Windows PowerShell 5.1 is insufficient. |
+| .NET 10 host/runtime | **10.0.x** (`Microsoft.NETCore.App`) to execute `LTRTool.dll`. The SDK and ASP.NET Core runtime are not required. | Source builds require SDK **10.0.404**, or a later **10.0.4xx** patch allowed by [global.json](tool/source/global.json). The SDK is not required just to publish or start a Runbook. |
+| Azure CLI (`az`) | **Not required when using the VM's managed identity**. The Runbook launches `LTRTool`, which performs authentication and data access. | Required only for `Grant-CosmosLTRPermissions.ps1`. |
+
+
+On Ubuntu 22.04, GNU `coreutils` (`realpath`, `install`, and
+`cp`), `curl`, `libpam0g`, and the Python host components required by the worker.
+The installer requires root or `sudo`; the Runbook execution account must be able
+to read the configuration, execute `dotnet`, and write to `WorkingDirectory`.
+
+
+
+Compatibility references, checked on 2026-12-01:
+
+- [Hybrid Worker OS and package prerequisites](https://learn.microsoft.com/azure/automation/extension-based-hybrid-runbook-worker-install#prerequisites).
+- [Linux Hybrid Worker runtime versions and discovery paths](https://learn.microsoft.com/azure/automation/automation-hrw-run-runbooks#linux-hybrid-worker).
+- [.NET installation and native dependencies on Ubuntu](https://learn.microsoft.com/dotnet/core/install/linux-ubuntu-install?pivots=os-linux-ubuntu-2204).
+- [PowerShell support lifecycle](https://learn.microsoft.com/powershell/scripting/install/powershell-support-lifecycle).
+
+### 4.3 Pre-deployment software checks
 
 Validate a Linux Hybrid Worker before publishing:
 
 ```bash
-pwsh -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion'
-/path/to/dotnet --version
+cat /etc/os-release
+uname -m
+python3 --version
+python3 -c 'import ctypes'
+/path/to/pwsh-7.2 -NoLogo -NoProfile -Command '$PSVersionTable.PSVersion'
+/path/to/dotnet --list-runtimes
 grep '^powershell_7_2_path=' /etc/environment
+command -v bash realpath install cp curl
 command -v az || true
 systemctl is-active hwd
 ```
 
+Replace the executable placeholders with the actual installed paths. Use
+`--list-runtimes` rather than `--version`: a runtime-only worker does not need
+the SDK.
+
 Expected:
 
+- The OS is Ubuntu 22.04 LTS and the architecture is `x86_64`.
+- Python reports `3.10.x` and importing `ctypes` succeeds.
 - PowerShell reports `7.2.x`.
-- `/path/to/dotnet --version` reports a .NET 10 SDK/runtime version, for example
-  `10.0.404`.
+- `/path/to/dotnet --list-runtimes` includes `Microsoft.NETCore.App 10.0.x`.
 - `/etc/environment` contains
   `powershell_7_2_path="/usr/bin/pwsh"` when `/usr/bin/pwsh` is the worker
   PowerShell 7.2 executable.
+- The required shell utilities are found.
 - `az` may be absent; that is acceptable on the worker.
 - `hwd` is `active` when the extension-based Hybrid Worker is healthy.
+
+Also confirm the extension version and successful provisioning in the VM's
+extension settings, and V2 registration in the Automation Hybrid Worker group.
+An active local `hwd` service alone does not verify these platform requirements.
 
 For Automation Hybrid Worker runtime discovery, set the following Automation
 environment/runtime paths as appropriate for the worker:
@@ -115,8 +233,9 @@ Installing it introduces another credential/client surface without a runtime
 requirement in this implementation.
 
 Pass the actual executable paths through `DotNetPath`, `ApplicationPath`, and
-`ConfigurationPath` when starting the job. The tool's default paths match the
-reference lab and should not be assumed on a new worker.
+`ConfigurationPath` when starting the job. Also pass the managed data-disk mount
+through `WorkingDirectory`. The tool's default paths are examples and should not
+be assumed on a new worker.
 
 ## 5. Identity and permission matrix
 
@@ -373,6 +492,7 @@ Example for a NoSQL-only deployment:
   -ConfigurationPath '/opt/cosmos-ltr/config.json' `
   -DotNetPath '/usr/bin/dotnet' `
   -ApplicationPath '/opt/cosmos-ltr/publish/LTRTool/LTRTool.dll' `
+  -WorkingDirectory '/mnt/cosmos-ltr' `
   -ReplicaRequired $false `
   -Wait `
   -Confirm:$false

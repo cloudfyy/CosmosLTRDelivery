@@ -62,6 +62,8 @@ param(
 
     [string] $ApplicationPath,
 
+    [string] $WorkingDirectory,
+
     [ValidateRange(1, 64)]
     [int] $Parallelism = 4,
 
@@ -119,7 +121,8 @@ foreach ($pair in @(
     @('BackupMonth', $BackupMonth),
     @('ConfigurationPath', $ConfigurationPath),
     @('DotNetPath', $DotNetPath),
-    @('ApplicationPath', $ApplicationPath)
+    @('ApplicationPath', $ApplicationPath),
+    @('WorkingDirectory', $WorkingDirectory)
 )) {
     if (-not [string]::IsNullOrWhiteSpace([string] $pair[1])) {
         $jobOptions[$pair[0]] = $pair[1]

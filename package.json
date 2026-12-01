@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "package": "CosmosLTRDelivery",
-  "builtAtUtc": "2026-11-25T01:05:39.1555853Z",
+  "builtAtUtc": "2026-12-01T03:16:33.5125054Z",
   "ltrTargetFramework": "net10.0",
   "automationRuntime": "PowerShell72",
   "project": "tool\\source\\LTRTool\\LTRTool.csproj",
