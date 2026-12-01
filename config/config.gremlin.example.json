@@ -20,6 +20,37 @@
     "managedIdentityClientId": "USER_ASSIGNED_IDENTITY_CLIENT_ID",
     "retentionMonths": 13,
     "workingDirectory": "/mnt/cosmos-ltr",
+    "resume": {
+      "enabled": true,
+      "stateDirectory": ".ltr-resume",
+      "transferBlockSizeMiB": 32,
+      "leaseDurationSeconds": 60
+    },
     "gremlinContainer": "BACKUP_CONTAINER"
+  },
+  "restore": {
+    "managedIdentityClientId": "RESTORE_IDENTITY_CLIENT_ID",
+    "workingDirectory": "/mnt/cosmos-ltr/restore",
+    "writeMode": "CreateOnly",
+    "maxRuPerSecond": 200,
+    "resume": {
+      "enabled": true,
+      "stateDirectory": ".ltr-restore-resume",
+      "transferBlockSizeMiB": 32,
+      "leaseDurationSeconds": 60
+    },
+    "source": {
+      "blobEndpoint": "https://STORAGE_ACCOUNT.blob.core.chinacloudapi.cn/",
+      "container": "BACKUP_CONTAINER",
+      "account": "SOURCE_GREMLIN_ACCOUNT",
+      "month": "2026-11"
+    },
+    "target": {
+      "accountResourceId": "/subscriptions/SUBSCRIPTION_ID/resourceGroups/RESOURCE_GROUP/providers/Microsoft.DocumentDB/databaseAccounts/TARGET_GREMLIN_ACCOUNT",
+      "database": "TARGET_DATABASE",
+      "containers": {
+        "SOURCE_GRAPH": "TARGET_GRAPH"
+      }
+    }
   }
 }

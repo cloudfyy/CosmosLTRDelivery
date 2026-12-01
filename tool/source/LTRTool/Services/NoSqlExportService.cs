@@ -1,9 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.IO.Compression;
 using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Azure.Core;
@@ -33,9 +30,10 @@ public sealed class NoSqlExportService
         LtrOptions options,
         TokenCredential credential,
         string workRoot,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
-        var startedUtc = DateTimeOffset.UtcNow;
+        var startedUtc = checkpoints.StartedUtc;
         using var client = new CosmosClient(
             target.DataEndpoint.AbsoluteUri.TrimEnd('/'),
             credential,
@@ -61,32 +59,29 @@ public sealed class NoSqlExportService
             "NoSQL sealing uses LatestVersion Change Feed; delete operations require All Versions and Deletes and are not captured in this recovery-set format yet."
         };
 
-        WriteJsonFile(workRoot, "metadata/account.json", account.Metadata);
-        var accountMetadataFile = await FileIntegrity.CreateRecordAsync(
-            "metadata/account.json", workRoot, 1, 0, cancellationToken);
+        var accountMetadataFile = await CheckpointedJsonFile.WriteAsync(
+            workRoot, "metadata/account.json", account.Metadata, 0,
+            checkpoints, cancellationToken);
         files.Add(accountMetadataFile);
 
         var databaseMetadata = new JsonObject
         {
             [target.DatabaseName] = database.Metadata
         };
-        WriteJsonFile(workRoot, "metadata/databases.json", databaseMetadata);
-        files.Add(await FileIntegrity.CreateRecordAsync(
-            "metadata/databases.json", workRoot, 1, database.RequestCharge, cancellationToken));
+        files.Add(await CheckpointedJsonFile.WriteAsync(
+            workRoot, "metadata/databases.json", databaseMetadata, database.RequestCharge,
+            checkpoints, cancellationToken));
 
         foreach (var containerName in target.Resources)
         {
             var containerSnapshot = await metadata.ReadContainerAsync(
                 client, target, containerName, cancellationToken);
-            WriteJsonFile(
+            files.Add(await CheckpointedJsonFile.WriteAsync(
                 workRoot,
                 $"metadata/containers/{containerName}.json",
-                containerSnapshot.Metadata);
-            files.Add(await FileIntegrity.CreateRecordAsync(
-                $"metadata/containers/{containerName}.json",
-                workRoot,
-                1,
+                containerSnapshot.Metadata,
                 containerSnapshot.RequestCharge,
+                checkpoints,
                 cancellationToken));
 
             var result = await ExportContainerAsync(
@@ -95,6 +90,7 @@ public sealed class NoSqlExportService
                 containerName,
                 options,
                 workRoot,
+                checkpoints,
                 cancellationToken);
             files.AddRange(result.Files);
             positions.AddRange(result.ChangeFeedPositions);
@@ -136,6 +132,7 @@ public sealed class NoSqlExportService
         string containerName,
         LtrOptions options,
         string workRoot,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
         var container = client.GetDatabase(target.DatabaseName).GetContainer(containerName);
@@ -144,6 +141,21 @@ public sealed class NoSqlExportService
         {
             throw new InvalidOperationException(
                 $"Cosmos DB returned no Feed Ranges for {target.DatabaseName}/{containerName}.");
+        }
+        var rangeScope = $"nosql:ranges:{target.DatabaseName}:{containerName}";
+        var rangeIdentity = ranges.Select(range => range.ToJsonString()).ToArray();
+        var savedRanges = await checkpoints.GetCheckpointAsync<string[]>(
+            rangeScope, cancellationToken: cancellationToken);
+        if (savedRanges is null)
+        {
+            await checkpoints.SetCheckpointAsync(
+                rangeScope, rangeIdentity, cancellationToken: cancellationToken);
+        }
+        else if (!savedRanges.SequenceEqual(rangeIdentity, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Cosmos DB Feed Ranges changed during the resumable export of " +
+                $"{target.DatabaseName}/{containerName}. Use a new backup ID for a fresh export.");
         }
 
         var cursors = new ConcurrentDictionary<string, ChangeFeedCursor>();
@@ -164,6 +176,7 @@ public sealed class NoSqlExportService
                         entry.index,
                         target,
                         containerName,
+                        checkpoints,
                         token);
                     cursors[cursor.FeedRangeJson] = cursor;
                 });
@@ -177,8 +190,8 @@ public sealed class NoSqlExportService
                     index,
                     target,
                     containerName,
-                    options,
                     workRoot,
+                    checkpoints,
                     cancellationToken)));
         var rangeResults = await RunConcurrentAsync(exportTasks, options.Parallelism, cancellationToken);
 
@@ -194,6 +207,7 @@ public sealed class NoSqlExportService
                     containerName,
                     options,
                     workRoot,
+                    checkpoints,
                     cancellationToken)));
         var catchUpResults = await RunConcurrentAsync(
             catchUpTasks, options.Parallelism, cancellationToken);
@@ -203,8 +217,7 @@ public sealed class NoSqlExportService
             changeFeedPositions.Add(result.Position);
         }
         var itemCount = rangeResults.Sum(result => result.File.ItemCount);
-        var requestCharge = files.Sum(file => file.RequestCharge) +
-            catchUpResults.Sum(result => result.Position.RequestCharge);
+        var requestCharge = files.Sum(file => file.RequestCharge);
         logger.Information(
             "Completed NoSQL full export for {Database}/{Container}: {Items} items, {Parts} data parts, {DeltaParts} delta parts, {RU:F2} RU",
             target.DatabaseName, containerName, itemCount, rangeResults.Length,
@@ -226,59 +239,111 @@ public sealed class NoSqlExportService
         int rangeIndex,
         LtrTarget target,
         string containerName,
-        LtrOptions options,
         string workRoot,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
         var relativePath = $"data/{target.DatabaseName}/{containerName}/part-{rangeIndex + 1:D5}.json.gz";
+        if (await checkpoints.TryReuseFileAsync(relativePath, cancellationToken) is { } existing)
+        {
+            return new FeedRangeExportResult(range.ToJsonString(), existing);
+        }
+        var feedRangeJson = range.ToJsonString();
+        var scope = $"nosql:data:{target.DatabaseName}:{containerName}:{rangeIndex + 1:D5}";
+        var pagePrefix =
+            $".pages/data/{target.DatabaseName}/{containerName}/range-{rangeIndex + 1:D5}/";
+        var state = await checkpoints.GetCheckpointAsync<NoSqlPageCheckpoint>(scope,
+            cancellationToken: cancellationToken);
+        var pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
+        if (state is not null &&
+            (state.SchemaVersion != 1 ||
+             state.FeedRangeJson != feedRangeJson ||
+             state.NextPage != pageFiles.Length))
+        {
+            await checkpoints.ResetAsync(scope, pagePrefix, cancellationToken);
+            state = null;
+            pageFiles = [];
+        }
+        state ??= new NoSqlPageCheckpoint(
+            1, feedRangeJson, null, 0, 0, 0, false);
         var localPath = Path.Combine(workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
-        long itemCount = 0;
-        double requestCharge = 0;
-        await using (var fileStream = File.Create(localPath))
-        await using (var gzip = new GZipStream(fileStream, CompressionLevel.SmallestSize, leaveOpen: false))
-        await using (var writer = new StreamWriter(gzip, new UTF8Encoding(false)))
+        while (!state.Complete)
         {
             using var iterator = container.GetItemQueryIterator<JsonObject>(
                 range,
                 new QueryDefinition("SELECT * FROM c"),
-                continuationToken: null,
+                continuationToken: state.ContinuationToken,
                 requestOptions: new QueryRequestOptions
                 {
                     MaxItemCount = 500,
                     PopulateIndexMetrics = true,
                     PriorityLevel = PriorityLevel.Low
                 });
-            while (iterator.HasMoreResults)
+            try
             {
-                try
+                var page = await iterator.ReadNextAsync(cancellationToken);
+                await throttle.AcquireAsync(page.RequestCharge, cancellationToken);
+                var lines = page.Select(item => item.ToJsonString()).ToArray();
+                var pagePath = $"{pagePrefix}page-{state.NextPage + 1:D8}.json.gz";
+                var pageLocalPath = Path.Combine(
+                    workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
+                await GzipJsonLines.WriteAtomicallyAsync(
+                    pageLocalPath, lines, cancellationToken);
+                var pageFile = await FileIntegrity.CreateRecordAsync(
+                    pagePath, workRoot, lines.LongLength, page.RequestCharge, cancellationToken);
+                var next = new NoSqlPageCheckpoint(
+                    1,
+                    feedRangeJson,
+                    page.ContinuationToken,
+                    state.NextPage + 1,
+                    state.ItemCount + lines.LongLength,
+                    state.RequestCharge + page.RequestCharge,
+                    !iterator.HasMoreResults);
+                await checkpoints.RecordFileAndCheckpointAsync(
+                    pageFile, scope, next, cancellationToken: cancellationToken);
+                state = next;
+                logger.Information(
+                    "NoSQL export page checkpointed. Database={Database} Container={Container} " +
+                    "Range={Range} Page={Page} Items={Items} RequestCharge={RequestCharge}",
+                    target.DatabaseName, containerName, rangeIndex + 1,
+                    state.NextPage, lines.LongLength, page.RequestCharge);
+                if (next.Complete)
                 {
-                    var page = await iterator.ReadNextAsync(cancellationToken);
-                    await throttle.AcquireAsync(page.RequestCharge, cancellationToken);
-                    requestCharge += page.RequestCharge;
-                    foreach (var item in page)
-                    {
-                        await writer.WriteLineAsync(item.ToJsonString());
-                        itemCount++;
-                    }
-                }
-                catch (CosmosException error)
-                {
-                    logger.Error(error,
-                        "NoSQL Feed Range export failed for {Database}/{Container} range={Range}. Status={Status} ActivityId={ActivityId} RequestCharge={RequestCharge} Diagnostics={Diagnostics}",
-                        target.DatabaseName, containerName, rangeIndex + 1,
-                        error.StatusCode, error.ActivityId, error.RequestCharge, error.Diagnostics);
-                    throw;
+                    break;
                 }
             }
+            catch (CosmosException error)
+            {
+                logger.Error(error,
+                    "NoSQL Feed Range export failed for {Database}/{Container} range={Range}. Status={Status} ActivityId={ActivityId} RequestCharge={RequestCharge} Diagnostics={Diagnostics}",
+                    target.DatabaseName, containerName, rangeIndex + 1,
+                    error.StatusCode, error.ActivityId, error.RequestCharge, error.Diagnostics);
+                throw;
+            }
+        }
+        pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
+        if (pageFiles.Length != state.NextPage)
+        {
+            throw new InvalidDataException(
+                $"NoSQL checkpoint page count mismatch for {target.DatabaseName}/{containerName} range {rangeIndex + 1}.");
+        }
+        if (pageFiles.Length == 0)
+        {
+            await GzipJsonLines.WriteAtomicallyAsync(localPath, [], cancellationToken);
+        }
+        else
+        {
+            await GzipJsonLines.ConcatenateAsync(
+                localPath, pageFiles.Select(file => file.LocalPath), cancellationToken);
         }
         var fileRecord = await FileIntegrity.CreateRecordAsync(
-            relativePath, workRoot, itemCount, requestCharge, cancellationToken);
+            relativePath, workRoot, state.ItemCount, state.RequestCharge, cancellationToken);
+        await checkpoints.RecordFileAsync(fileRecord, cancellationToken);
         logger.Information(
             "Exported Feed Range {Range} for {Database}/{Container}: {Items} items, {Bytes} bytes, {RU:F2} RU, sha256={Sha256}",
-            rangeIndex + 1, target.DatabaseName, containerName, itemCount, fileRecord.ByteCount,
-            requestCharge, fileRecord.Sha256);
-        return new FeedRangeExportResult(range.ToJsonString(), fileRecord);
+            rangeIndex + 1, target.DatabaseName, containerName, state.ItemCount, fileRecord.ByteCount,
+            state.RequestCharge, fileRecord.Sha256);
+        return new FeedRangeExportResult(feedRangeJson, fileRecord);
     }
 
     private async Task<ChangeFeedCursor> CaptureChangeFeedStartAsync(
@@ -287,8 +352,27 @@ public sealed class NoSqlExportService
         int index,
         LtrTarget target,
         string containerName,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
+        var scope = $"nosql:changefeed-start:{target.DatabaseName}:{containerName}:{index + 1:D5}";
+        var saved = await checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
+            scope, cancellationToken: cancellationToken);
+        var feedRangeJson = range.ToJsonString();
+        if (saved is not null)
+        {
+            if (saved.SchemaVersion != 1 || saved.FeedRangeJson != feedRangeJson)
+            {
+                throw new InvalidOperationException(
+                    "The saved Change Feed cursor belongs to a different Feed Range.");
+            }
+            logger.Information(
+                "Change Feed start cursor resumed. Database={Database} Container={Container} Range={Range}",
+                target.DatabaseName, containerName, index + 1);
+            return new ChangeFeedCursor(
+                index, saved.FeedRangeJson, saved.ContinuationToken,
+                saved.InitialDocuments, saved.RequestCharge);
+        }
         using var iterator = container.GetChangeFeedStreamIterator(
             ChangeFeedStartFrom.Now(range),
             ChangeFeedMode.LatestVersion,
@@ -322,8 +406,22 @@ public sealed class NoSqlExportService
                         throw new InvalidDataException(
                             $"Change Feed range {index + 1} did not return a start continuation token.");
                     }
-                    return new ChangeFeedCursor(
-                        index, range.ToJsonString(), response.ContinuationToken, documents, requestCharge);
+                    var cursor = new ChangeFeedCursor(
+                        index, feedRangeJson, response.ContinuationToken,
+                        documents, requestCharge);
+                    await checkpoints.SetCheckpointAsync(
+                        scope,
+                        new NoSqlChangeFeedStartCheckpoint(
+                            1,
+                            cursor.FeedRangeJson,
+                            cursor.StartContinuationToken,
+                            [.. documents],
+                            cursor.RequestCharge),
+                        cancellationToken: cancellationToken);
+                    logger.Information(
+                        "Change Feed start cursor checkpointed. Database={Database} Container={Container} Range={Range} Changes={ChangeCount}",
+                        target.DatabaseName, containerName, index + 1, documents.Count);
+                    return cursor;
                 }
                 response.EnsureSuccessStatusCode();
                 documents.AddRange(await ReadChangeFeedDocumentsAsync(response));
@@ -338,16 +436,63 @@ public sealed class NoSqlExportService
         string containerName,
         LtrOptions options,
         string workRoot,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
         var relativePath = $"changefeed/{target.DatabaseName}/{containerName}/delta-{cursor.Index + 1:D5}.json.gz";
-        var localPath = Path.Combine(workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
-        var lines = new List<string>(cursor.InitialDocuments);
-        var continuation = cursor.StartContinuationToken;
-        var requestCharge = cursor.RequestCharge;
+        if (await checkpoints.TryReuseFileAsync(relativePath, cancellationToken) is { } existing)
+        {
+            var savedPosition = await checkpoints.GetCheckpointAsync<ChangeFeedPosition>(
+                $"nosql:changefeed-position:{target.DatabaseName}:{containerName}:{cursor.Index + 1:D5}",
+                cancellationToken: cancellationToken);
+            return new ChangeFeedCatchUpResult(
+                existing,
+                savedPosition ?? throw new InvalidDataException(
+                    "A completed Change Feed file is missing its persisted position."));
+        }
+
+        var scope = $"nosql:changefeed:{target.DatabaseName}:{containerName}:{cursor.Index + 1:D5}";
+        var positionScope =
+            $"nosql:changefeed-position:{target.DatabaseName}:{containerName}:{cursor.Index + 1:D5}";
+        var pagePrefix =
+            $".pages/changefeed/{target.DatabaseName}/{containerName}/range-{cursor.Index + 1:D5}/";
+        var state = await checkpoints.GetCheckpointAsync<NoSqlChangeFeedCheckpoint>(
+            scope, cancellationToken: cancellationToken);
+        var pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
+        if (state is not null &&
+            (state.SchemaVersion != 1 ||
+             state.StartContinuationToken != cursor.StartContinuationToken ||
+             state.NextPage != pageFiles.Length))
+        {
+            await checkpoints.ResetAsync(scope, pagePrefix, cancellationToken);
+            state = null;
+            pageFiles = [];
+        }
+        state ??= new NoSqlChangeFeedCheckpoint(
+            1, cursor.StartContinuationToken, cursor.StartContinuationToken,
+            0, 0, cursor.RequestCharge, false);
+        if (!state.Complete && state.NextPage == 0 && cursor.InitialDocuments.Count != 0)
+        {
+            var pagePath = $"{pagePrefix}page-00000001.json.gz";
+            var pageLocalPath = Path.Combine(
+                workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
+            await GzipJsonLines.WriteAtomicallyAsync(
+                pageLocalPath, cursor.InitialDocuments, cancellationToken);
+            var initialFile = await FileIntegrity.CreateRecordAsync(
+                pagePath, workRoot, cursor.InitialDocuments.Count, cursor.RequestCharge,
+                cancellationToken);
+            state = state with
+            {
+                NextPage = 1,
+                ItemCount = cursor.InitialDocuments.Count
+            };
+            await checkpoints.RecordFileAndCheckpointAsync(
+                initialFile, scope, state, cancellationToken: cancellationToken);
+        }
+
+        var continuation = state.EndContinuationToken ?? state.StartContinuationToken;
         var deadline = DateTimeOffset.UtcNow.AddSeconds(options.ChangeFeedCatchUpSeconds);
-        while (DateTimeOffset.UtcNow < deadline)
+        while (!state.Complete && DateTimeOffset.UtcNow < deadline)
         {
             using var iterator = container.GetChangeFeedStreamIterator(
                 ChangeFeedStartFrom.ContinuationToken(continuation),
@@ -370,38 +515,102 @@ public sealed class NoSqlExportService
             {
                 var charge = response.Headers.RequestCharge;
                 await throttle.AcquireAsync(charge, cancellationToken);
-                requestCharge += charge;
+                var requestCharge = state.RequestCharge + charge;
                 if (!string.IsNullOrWhiteSpace(response.ContinuationToken))
                 {
                     continuation = response.ContinuationToken;
                 }
                 if (response.StatusCode == HttpStatusCode.NotModified)
                 {
+                    state = state with
+                    {
+                        EndContinuationToken = continuation,
+                        RequestCharge = requestCharge,
+                        Complete = true
+                    };
+                    await checkpoints.SetCheckpointAsync(
+                        scope, state, cancellationToken: cancellationToken);
                     break;
                 }
                 response.EnsureSuccessStatusCode();
-                lines.AddRange(await ReadChangeFeedDocumentsAsync(response));
+                var lines = await ReadChangeFeedDocumentsAsync(response);
+                if (lines.Count == 0)
+                {
+                    state = state with
+                    {
+                        EndContinuationToken = continuation,
+                        RequestCharge = requestCharge
+                    };
+                    await checkpoints.SetCheckpointAsync(
+                        scope, state, cancellationToken: cancellationToken);
+                    continue;
+                }
+                var pagePath = $"{pagePrefix}page-{state.NextPage + 1:D8}.json.gz";
+                var pageLocalPath = Path.Combine(
+                    workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
+                await GzipJsonLines.WriteAtomicallyAsync(
+                    pageLocalPath, lines, cancellationToken);
+                var pageFile = await FileIntegrity.CreateRecordAsync(
+                    pagePath, workRoot, lines.Count, charge, cancellationToken);
+                state = state with
+                {
+                    EndContinuationToken = continuation,
+                    NextPage = state.NextPage + 1,
+                    ItemCount = state.ItemCount + lines.Count,
+                    RequestCharge = requestCharge
+                };
+                await checkpoints.RecordFileAndCheckpointAsync(
+                    pageFile, scope, state, cancellationToken: cancellationToken);
+                logger.Information(
+                    "Change Feed page checkpointed. Database={Database} Container={Container} " +
+                    "Range={Range} Page={Page} Changes={ChangeCount} RequestCharge={RequestCharge}",
+                    target.DatabaseName, containerName, cursor.Index + 1,
+                    state.NextPage, lines.Count, charge);
             }
         }
-        if (DateTimeOffset.UtcNow >= deadline)
+        if (!state.Complete)
         {
             throw new TimeoutException(
                 $"Change Feed did not catch up for {target.DatabaseName}/{containerName} range {cursor.Index + 1} within {options.ChangeFeedCatchUpSeconds} seconds.");
         }
 
-        await GzipJsonLines.WriteAsync(localPath, lines, cancellationToken);
+        pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
+        if (pageFiles.Length != state.NextPage)
+        {
+            throw new InvalidDataException(
+                $"Change Feed checkpoint page count mismatch for {target.DatabaseName}/{containerName} range {cursor.Index + 1}.");
+        }
+        var localPath = Path.Combine(
+            workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        if (pageFiles.Length == 0)
+        {
+            await GzipJsonLines.WriteAtomicallyAsync(localPath, [], cancellationToken);
+        }
+        else
+        {
+            await GzipJsonLines.ConcatenateAsync(
+                localPath, pageFiles.Select(file => file.LocalPath), cancellationToken);
+        }
         var file = await FileIntegrity.CreateRecordAsync(
-            relativePath, workRoot, lines.Count, requestCharge, cancellationToken);
+            relativePath, workRoot, state.ItemCount, state.RequestCharge, cancellationToken);
+        var position = new ChangeFeedPosition(
+            target.DatabaseName,
+            containerName,
+            cursor.FeedRangeJson,
+            cursor.StartContinuationToken,
+            state.EndContinuationToken ?? continuation,
+            state.ItemCount,
+            state.RequestCharge);
+        await checkpoints.RecordFileAndCheckpointAsync(
+            file, positionScope, position, cancellationToken: cancellationToken);
+        logger.Information(
+            "Change Feed sealing checkpoint completed. Database={Database} Container={Container} " +
+            "Range={Range} Changes={ChangeCount} RequestCharge={RequestCharge}",
+            target.DatabaseName, containerName, cursor.Index + 1,
+            state.ItemCount, state.RequestCharge);
         return new ChangeFeedCatchUpResult(
             file,
-            new ChangeFeedPosition(
-                target.DatabaseName,
-                containerName,
-                cursor.FeedRangeJson,
-                cursor.StartContinuationToken,
-                continuation,
-                lines.Count,
-                requestCharge));
+            position);
     }
 
     private async Task<SampleQueryValidation> RunSampleQueryAsync(
@@ -456,19 +665,6 @@ public sealed class NoSqlExportService
         return documents.EnumerateArray()
             .Select(item => item.GetRawText())
             .ToArray();
-    }
-
-    private static void WriteJsonFile(string workRoot, string relativePath, JsonNode node)
-    {
-        var path = Path.Combine(workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(
-            path,
-            node.ToJsonString(new JsonSerializerOptions(JsonSerializerDefaults.Web)
-            {
-                WriteIndented = true
-            }),
-            new UTF8Encoding(false));
     }
 
     private static async Task<T[]> RunConcurrentAsync<T>(

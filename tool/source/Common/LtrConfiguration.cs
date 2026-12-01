@@ -20,12 +20,52 @@ public sealed record LtrStorageSettings(
     string[]? Containers = null,
     string? ReplicaBlobEndpoint = null);
 
+public sealed record LtrResumeSettings(
+    bool Enabled = true,
+    string StateDirectory = ".ltr-resume",
+    int TransferBlockSizeMiB = 32,
+    int LeaseDurationSeconds = 60)
+{
+    public void Validate(string scope)
+    {
+        if (string.IsNullOrWhiteSpace(StateDirectory) ||
+            Path.IsPathRooted(StateDirectory) ||
+            StateDirectory.Split(['/', '\\'], StringSplitOptions.None)
+                .Any(segment => segment is "" or "." or "..") ||
+            StateDirectory.Contains(':', StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"{scope} resume stateDirectory must be a safe relative path.");
+        }
+        if (TransferBlockSizeMiB is < 1 or > 256)
+        {
+            throw new ArgumentException(
+                $"{scope} resume transferBlockSizeMiB must be from 1 to 256.");
+        }
+        if (LeaseDurationSeconds is < 15 or > 60)
+        {
+            throw new ArgumentException(
+                $"{scope} resume leaseDurationSeconds must be from 15 to 60.");
+        }
+    }
+}
+
 public sealed record LtrBackupSettings(
     string? ManagedIdentityClientId = null,
     int RetentionMonths = 13,
     string? NoSqlContainer = null,
     string? GremlinContainer = null,
-    string? WorkingDirectory = null);
+    string? WorkingDirectory = null,
+    LtrResumeSettings? Resume = null);
+
+public sealed record LtrRestoreSettings(
+    RestoreSourceSettings Source,
+    RestoreTargetSettings Target,
+    string? ManagedIdentityClientId = null,
+    string? WorkingDirectory = null,
+    RestoreWriteMode WriteMode = RestoreWriteMode.CreateOnly,
+    double MaxRuPerSecond = 200,
+    LtrResumeSettings? Resume = null);
 
 public sealed record LtrConfiguration(
     string CloudName,
@@ -33,7 +73,8 @@ public sealed record LtrConfiguration(
     LtrNoSqlSettings? NoSql = null,
     LtrGremlinSettings? Gremlin = null,
     LtrBackupSettings? Backup = null,
-    string? PrivateEndpointSubnet = null)
+    string? PrivateEndpointSubnet = null,
+    LtrRestoreSettings? Restore = null)
 {
     public static LtrConfiguration Load(string path)
     {
@@ -48,7 +89,11 @@ public sealed record LtrConfiguration(
             new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true,
-                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+                Converters =
+                {
+                    new JsonStringEnumConverter<RestoreWriteMode>(allowIntegerValues: false)
+                }
             }) ?? throw new InvalidDataException("The LTR configuration is empty.");
         configuration.Validate();
         return configuration;
@@ -129,6 +174,19 @@ public sealed record LtrConfiguration(
                     Backup.GremlinContainer,
                     "Gremlin backup storage container");
             }
+            Backup.Resume?.Validate("Backup");
+        }
+        if (Restore is not null)
+        {
+            new RestoreConfiguration(
+                CloudName,
+                Restore.Source,
+                Restore.Target,
+                Restore.ManagedIdentityClientId,
+                Restore.WorkingDirectory,
+                Restore.WriteMode,
+                Restore.MaxRuPerSecond,
+                Restore.Resume).Validate();
         }
     }
 

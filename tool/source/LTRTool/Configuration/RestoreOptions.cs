@@ -35,7 +35,7 @@ public sealed record RestoreOptions(string ConfigurationPath, string LogLevel)
 LTRTool restore --config FILE [--mode Plan] [--log-level Information]
 
 Read-only recovery-set validation and planning for pre-created NoSQL/Gremlin targets.
-The configuration is a separate restore configuration, not the export configuration.
+The config is the same unified configuration used for backup; it must contain a restore section.
 No target data, schema, throughput, or backup blobs are changed.
 Apply, overwrite execution, and resume execution are not implemented.
 The JSON plan and staging files are retained in restore workingDirectory.

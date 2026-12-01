@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace CosmosLab.Common;
@@ -32,21 +31,29 @@ public sealed record RestoreConfiguration(
     string? ManagedIdentityClientId = null,
     string? WorkingDirectory = null,
     RestoreWriteMode WriteMode = RestoreWriteMode.CreateOnly,
-    double MaxRuPerSecond = 200)
+    double MaxRuPerSecond = 200,
+    LtrResumeSettings? Resume = null)
 {
     public static RestoreConfiguration Load(string path)
     {
-        var configuration = JsonSerializer.Deserialize<RestoreConfiguration>(
-            File.ReadAllText(path),
-            new JsonSerializerOptions
-            {
-                PropertyNameCaseInsensitive = true,
-                UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
-                RespectRequiredConstructorParameters = true,
-                Converters = { new JsonStringEnumConverter<RestoreWriteMode>(allowIntegerValues: false) }
-            }) ?? throw new InvalidDataException("The restore configuration is empty.");
-        configuration.Validate();
-        return configuration;
+        var configuration = LtrConfiguration.Load(path);
+        if (configuration.Restore is null)
+        {
+            throw new InvalidDataException(
+                "The unified configuration does not contain a restore section.");
+        }
+        var restore = configuration.Restore;
+        var resolved = new RestoreConfiguration(
+            configuration.CloudName,
+            restore.Source,
+            restore.Target,
+            restore.ManagedIdentityClientId,
+            restore.WorkingDirectory,
+            restore.WriteMode,
+            restore.MaxRuPerSecond,
+            restore.Resume);
+        resolved.Validate();
+        return resolved;
     }
 
     public void Validate()
@@ -96,6 +103,7 @@ public sealed record RestoreConfiguration(
         {
             throw new ArgumentException("Restore maxRuPerSecond must be from 1 to 1000000.");
         }
+        Resume?.Validate("Restore");
     }
 
     private static void ValidateName(string value, string description)

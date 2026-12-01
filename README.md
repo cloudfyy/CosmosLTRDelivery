@@ -372,6 +372,12 @@ NoSQL minimum:
     "managedIdentityClientId": "00000000-0000-0000-0000-000000000000",
     "retentionMonths": 13,
     "workingDirectory": "/mnt/cosmos-ltr",
+    "resume": {
+      "enabled": true,
+      "stateDirectory": ".ltr-resume",
+      "transferBlockSizeMiB": 32,
+      "leaseDurationSeconds": 60
+    },
     "noSqlContainer": "ltr-backups"
   }
 }
@@ -398,6 +404,49 @@ Working-directory precedence, highest first:
 
 Omitting the setting or setting it to `null` retains the fallback behavior;
 empty or whitespace-only values are rejected.
+
+`backup.resume` controls backup-side continuation:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Keep local/Blob progress across process or VM restarts. When `false`, use a unique one-shot staging prefix, no Blob operation lease/identity marker, and delete the local checkpoint plus one-shot staging on normal failure handling. A process/VM crash can still leave one-shot staging for Blob lifecycle cleanup. |
+| `stateDirectory` | `.ltr-resume` | Safe path relative to `WorkingDirectory`; the effective operation root also includes API/account/backup ID. |
+| `transferBlockSizeMiB` | `32` | Block Blob transfer block size. Valid range: 1-256 MiB. Smaller blocks resume more granularly but add request overhead. |
+| `leaseDurationSeconds` | `60` | Azure Blob operation-lease duration. It must be 15-60 seconds and is renewed automatically while the worker owns the operation. |
+
+Backup progress is stored in two layers:
+
+```text
+<WorkingDirectory>/<stateDirectory>/<Api>/<account>/<backupId>/
+  .state/
+    checkpoint.sqlite3
+    operation.lock
+  .pages/
+  metadata/
+  data/
+  changefeed/
+```
+
+`checkpoint.sqlite3` holds source continuation, completed local-file checksums,
+item/RU counts, Gremlin page offsets and label counts. It is protected by a
+process-exclusive `operation.lock`. The Blob side stores resumable identity
+under `.leases/cosmos-ltr/.../operation.json`, a `STAGING` marker, and uncommitted
+Block Blob blocks under the deterministic `.staging` prefix. Azure expires
+uncommitted blocks after seven days; an expired upload is simply restaged by
+block from the unchanged local file.
+
+Failed backup attempts retain local pages and Blob progress for the next run
+with the same account, backup ID, selected resources, cloud and Storage target.
+The operation fingerprint is checked before reuse. Changing the target or
+resource selection requires a new backup ID. Completed backups delete the
+local operation root and release/delete the Blob operation marker; completed
+Recovery Set blobs remain immutable.
+
+To resume, rerun the same export/start command after fixing the failure. Keep
+the same `BackupId`; the default month-derived ID is suitable within the same
+month, while operators resuming after a month boundary should have set an
+explicit `BackupId` when the operation started. Do not rename the local
+operation directory or manually edit `checkpoint.sqlite3`.
 
 Set `replicaBlobEndpoint` only when the Storage account supports read access to
 secondary (`RAGRS` or `RAGZRS`) and the worker can resolve/access the secondary
@@ -646,6 +695,11 @@ NoSQL export:
 - Limits Feed Range parallelism.
 - Applies a token bucket keyed to consumed request units.
 - Honors the Cosmos SDK 429 retry policy and SDK `Retry-After` handling.
+- Persists Feed Range continuation tokens after each GZIP page.
+- Reuses verified page files and atomically concatenates them into the final
+  range part after the last page has completed.
+- Persists Change Feed start and end continuation tokens separately from local
+  page files.
 
 Gremlin export:
 
@@ -655,11 +709,54 @@ Gremlin export:
   backoff otherwise.
 - Uses bounded 500-row `range` pages and streams each page to its own GZIP part.
 - Extracts both edge endpoints with labels and partition keys.
+- Resumes only verified compressed parts. The SQLite checkpoint records the next
+  offset and label totals; a missing/corrupt part restarts that graph stream.
 
 ARM metadata reads:
 
 - Retry 429 and transient 5xx responses.
 - Honor `Retry-After` when present.
+
+### 14.1 NoSQL deletes and Change Feed mode
+
+The implementation still uses `LatestVersion`; enablement on the Cosmos account
+alone does not change the LTRTool mode. `LatestVersion` records creates/updates
+but does not provide delete events. To make deletes available to a future AVD
+implementation:
+
+1. Select an Azure Cosmos DB for NoSQL account. This mode isn't available for
+   Gremlin, MongoDB, Cassandra, Table, or PostgreSQL accounts.
+2. Migrate the account to Continuous Backup in the **Point in time restore** /
+   **Backup & Restore** blade, choosing `Continuous7Days`,
+   `Continuous30Days`, or `Continuous35Days`. Migration from periodic backup to
+   continuous backup is one-way and affects cost/retention.
+3. Wait for migration to finish. With Azure CLI in Azure China:
+
+   ```bash
+   az cloud set --name AzureChinaCloud
+   az cosmosdb update \
+     --resource-group <resource-group> \
+     --name <nosql-account> \
+     --backup-policy-type Continuous \
+     --continuous-tier Continuous30Days
+   ```
+
+4. Open the account's **Features** page and enable **All versions and deletes
+   change feed mode**. Activation can take up to 30 minutes, and the account
+   should not be changed during that period. The capability can also be set by
+   the supported preview REST API property
+   `properties.enableAllVersionsAndDeletesChangeFeed=true`; use the current
+   Azure China ARM endpoint and a supported preview API version.
+5. Verify the account is in Continuous mode and the feature shows enabled before
+   changing an application to `ChangeFeedMode.AllVersionsAndDeletes`.
+
+AVD retains changes only inside the selected continuous-backup window and
+cannot start from the beginning or an arbitrary past timestamp. It must start
+from `Now` or a valid continuation token. Delete events include identity and
+operation metadata, not the previous item value. LTRTool's backup/checksum format
+and restore execution must be extended to preserve and apply those delete
+events; current monthly exports must continue to be described as
+LatestVersion/No-delete until that implementation is complete.
 
 ## 15. Operational controls
 
@@ -698,13 +795,13 @@ yet; run the command directly on the prepared worker.
 
 ### 17.1 Configuration
 
-Copy [restore.nosql.example.json](config/restore.nosql.example.json) or
-[restore.gremlin.example.json](config/restore.gremlin.example.json) to a local
-restore configuration and replace every placeholder. Set the managed identity
-client ID to `null` to use the normal credential chain without selecting a
-user-assigned identity.
+Backup and restore use the same `config.json`. Copy
+`config/config.nosql.example.json` or `config/config.gremlin.example.json`, keep
+the appropriate `backup` section, and replace every placeholder under
+`restore`. Set the restore managed identity client ID to `null` to use the
+normal credential chain without selecting a user-assigned identity.
 
-This is a **separate configuration contract** from the export configuration:
+Restore settings are nested under the root `restore` property:
 
 | Setting | Meaning |
 | --- | --- |
@@ -715,6 +812,7 @@ This is a **separate configuration contract** from the export configuration:
 | `writeMode` | `CreateOnly` requires an empty target. `Upsert` records explicit future whole-record replacement intent and permits planning a nonempty target; it does not execute writes or simulate every item conflict. |
 | `workingDirectory` | Local restore cache, disk-backed identity index, and JSON plan root. Defaults to `cosmos-ltr-restore` under the OS temporary directory. |
 | `maxRuPerSecond` | Budget for target data-read preflight, using the existing request-charge throttle. |
+| `restore.resume` | Future restore download/write checkpoint and transfer settings. It is present in the unified configuration but restore execution is still Plan-only. |
 
 Target databases and containers/graphs must already exist. Planning checks
 partition-key paths/kind/version, unique-key policy, and default TTL; indexing
@@ -751,7 +849,7 @@ Review and remove the specific per-plan cache when it is no longer needed.
 
 ```bash
 dotnet /opt/cosmos-ltr/publish/LTRTool/LTRTool.dll restore \
-  --config /opt/cosmos-ltr/restore.json \
+  --config /opt/cosmos-ltr/config.json \
   --mode Plan
 ```
 

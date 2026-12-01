@@ -403,7 +403,19 @@ internal sealed class PlanFixture : IDisposable
     {
         Directory.CreateDirectory(root);
         var path = Path.Combine(root, "restore.json");
-        File.WriteAllText(path, json.ToJsonString(LtrJson.Options));
+        var restore = json.DeepClone().AsObject();
+        restore.Remove("cloudName");
+        var unified = new JsonObject
+        {
+            ["cloudName"] = "AzureChinaCloud",
+            ["storage"] = new JsonObject
+            {
+                ["blobEndpoint"] = "https://archive.blob.core.chinacloudapi.cn/",
+                ["containers"] = new JsonArray("backups")
+            },
+            ["restore"] = restore
+        };
+        File.WriteAllText(path, unified.ToJsonString(LtrJson.Options));
         return RestoreConfiguration.Load(path);
     }
 

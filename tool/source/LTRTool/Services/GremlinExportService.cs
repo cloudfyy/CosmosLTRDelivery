@@ -1,12 +1,8 @@
 using System.Globalization;
-using System.Text;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Azure.Core;
 using CosmosLab.Common;
 using Gremlin.Net.Driver;
-using Gremlin.Net.Driver.Exceptions;
-using Gremlin.Net.Structure.IO.GraphSON;
 using Microsoft.Azure.Cosmos;
 using Serilog;
 
@@ -14,10 +10,6 @@ namespace CosmosLab.LTRTool;
 
 public sealed class GremlinExportService
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
     private readonly CosmosMetadataService metadata;
     private readonly GremlinPagedExporter pagedExporter;
     private readonly GremlinQueryExecutor queryExecutor;
@@ -40,9 +32,10 @@ public sealed class GremlinExportService
         CloudEnvironment cloud,
         TokenCredential credential,
         string workRoot,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
-        var startedUtc = DateTimeOffset.UtcNow;
+        var startedUtc = checkpoints.StartedUtc;
         var key = await cloud.ReadGremlinKeyAsync(credential, target.AccountResourceId);
         var account = await metadata.ReadAccountAsync(
             null, target, cancellationToken);
@@ -57,16 +50,16 @@ public sealed class GremlinExportService
             "schema-v2 uses paged vertices and edges with explicit endpoint partition keys.";
         var warnings = new[] { warning };
 
-        WriteJsonFile(workRoot, "metadata/account.json", account.Metadata);
-        files.Add(await FileIntegrity.CreateRecordAsync(
-            "metadata/account.json", workRoot, 1, 0, cancellationToken));
+        files.Add(await CheckpointedJsonFile.WriteAsync(
+            workRoot, "metadata/account.json", account.Metadata, 0,
+            checkpoints, cancellationToken));
         var databaseMetadata = new JsonObject
         {
             [target.DatabaseName] = database.Metadata
         };
-        WriteJsonFile(workRoot, "metadata/databases.json", databaseMetadata);
-        files.Add(await FileIntegrity.CreateRecordAsync(
-            "metadata/databases.json", workRoot, 1, database.RequestCharge, cancellationToken));
+        files.Add(await CheckpointedJsonFile.WriteAsync(
+            workRoot, "metadata/databases.json", databaseMetadata, database.RequestCharge,
+            checkpoints, cancellationToken));
 
         foreach (var graphName in target.Resources)
         {
@@ -74,20 +67,17 @@ public sealed class GremlinExportService
                 null, target, graphName, cancellationToken);
             containerSnapshot.Metadata["feedRangeExportSupported"] = false;
             containerSnapshot.Metadata["changeFeedSealingSupported"] = false;
-            WriteJsonFile(
+            files.Add(await CheckpointedJsonFile.WriteAsync(
                 workRoot,
                 $"metadata/containers/{graphName}.json",
-                containerSnapshot.Metadata);
-            files.Add(await FileIntegrity.CreateRecordAsync(
-                $"metadata/containers/{graphName}.json",
-                workRoot,
-                1,
+                containerSnapshot.Metadata,
                 containerSnapshot.RequestCharge,
+                checkpoints,
                 cancellationToken));
 
             var graphResult = await ExportGraphAsync(
                 target, key, graphName, options, workRoot,
-                containerSnapshot.Metadata, cancellationToken);
+                containerSnapshot.Metadata, checkpoints, cancellationToken);
             files.AddRange(graphResult.Files);
             itemCounts[$"{target.DatabaseName}/{graphName}"] = graphResult.ItemCount;
             containers.Add(new ContainerRecoveryMetadata(
@@ -126,6 +116,7 @@ public sealed class GremlinExportService
         LtrOptions options,
         string workRoot,
         JsonObject containerMetadata,
+        BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
         using var client = GremlinQueryExecutor.CreateClient(
@@ -136,10 +127,10 @@ public sealed class GremlinExportService
             containerMetadata);
         var vertices = await pagedExporter.ExportVerticesAsync(
             client, partitionKeyProperty, target.DatabaseName, graphName,
-            workRoot, cancellationToken);
+            workRoot, checkpoints, cancellationToken);
         var edges = await pagedExporter.ExportEdgesAsync(
             client, partitionKeyProperty, target.DatabaseName, graphName,
-            workRoot, cancellationToken);
+            workRoot, checkpoints, cancellationToken);
         var sampleRows = await SubmitWithRetryAsync<Dictionary<string, object>>(
             client, $"g.V().limit({Math.Max(1, options.SampleQueryCount)})", cancellationToken);
         var vertexCount = vertices.ItemCount;
@@ -179,19 +170,6 @@ public sealed class GremlinExportService
 
     private static double ReadRequestCharge<T>(ResultSet<T> result) =>
         GremlinQueryExecutor.ReadRequestCharge(result);
-
-    private static void WriteJsonFile(string workRoot, string relativePath, JsonNode node)
-    {
-        var path = Path.Combine(workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(
-            path,
-            node.ToJsonString(new JsonSerializerOptions(JsonSerializerDefaults.Web)
-            {
-                WriteIndented = true
-            }),
-            new UTF8Encoding(false));
-    }
 
 }
 

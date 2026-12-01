@@ -25,19 +25,23 @@ public sealed class RecoverySetFinalizer
         AccountExportResult export,
         LtrOptions options,
         string workRoot,
+        RecoverySetLocation location,
+        CosmosLab.Common.LtrResumeSettings resume,
+        BackupBlobOperationLease? operationLease,
         CancellationToken cancellationToken)
     {
         var startedUtc = export.StartedUtc;
+        Action? validateOperation = operationLease is null
+            ? null
+            : operationLease.ThrowIfLost;
         var storage = new RecoverySetStorage(
             export.Target.PrimaryBlobEndpoint,
             export.Target.ReplicaBlobEndpoint,
             export.Credential,
             export.Target.BlobContainerName,
-            logger);
-        var backupId = options.BackupId ??
-            $"cosmos-{export.Target.AccountName}-{startedUtc:yyyy-MM}";
-        var location = RecoverySetStorage.CreateLocation(
-            export.Target.AccountName, backupId, startedUtc, options.BackupMonth);
+            logger,
+            resume,
+            validateOperation);
         var stagedFiles = export.Files.ToList();
 
         await RecoverySetValidator.ValidateAsync(
@@ -98,7 +102,8 @@ public sealed class RecoverySetFinalizer
         stagedFiles.Add(await FileIntegrity.CreateRecordAsync(
             "manifest.json", workRoot, 1, 0, cancellationToken));
 
-        await storage.PrepareAsync(location, cancellationToken);
+        await storage.PrepareAsync(
+            location, operationLease?.IsNew ?? true, cancellationToken);
         await storage.StageFilesAsync(location, stagedFiles, cancellationToken);
         await storage.PromoteAsync(location, stagedFiles, cancellationToken);
 

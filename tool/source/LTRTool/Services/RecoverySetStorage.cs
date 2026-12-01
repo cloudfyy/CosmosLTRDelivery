@@ -5,6 +5,7 @@ using System.Text.Json;
 using Azure;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
+using Azure.Storage.Blobs.Specialized;
 using Serilog;
 
 namespace CosmosLab.LTRTool;
@@ -16,18 +17,24 @@ public sealed class RecoverySetStorage
     private readonly BlobServiceClient? replica;
     private readonly string containerName;
     private readonly ILogger logger;
+    private readonly ResumableBlobUploader uploader;
 
     public RecoverySetStorage(
         Uri primaryBlobEndpoint,
         Uri? replicaBlobEndpoint,
         Azure.Core.TokenCredential credential,
         string containerName,
-        ILogger logger)
+        ILogger logger,
+        CosmosLab.Common.LtrResumeSettings? resume = null,
+        Action? validateOperation = null)
     {
         primary = new BlobServiceClient(primaryBlobEndpoint, credential);
         replica = replicaBlobEndpoint is null ? null : new BlobServiceClient(replicaBlobEndpoint, credential);
         this.containerName = containerName;
         this.logger = logger.ForContext<RecoverySetStorage>();
+        var effectiveResume = resume ?? new CosmosLab.Common.LtrResumeSettings();
+        uploader = new ResumableBlobUploader(
+            effectiveResume.TransferBlockSizeMiB, this.logger, validateOperation);
     }
 
     public static RecoverySetLocation CreateLocation(string accountName, string backupId, DateTimeOffset startedUtc, string? month)
@@ -42,7 +49,8 @@ public sealed class RecoverySetStorage
             normalizedId = $"{normalizedId}{expectedSuffix}";
         }
         var finalPrefix = $"{RootFolder}/{accountName}/{recoveryMonth}";
-        var stagingPrefix = $".staging/{RootFolder}/{accountName}/{recoveryMonth}/{normalizedId}/{Guid.NewGuid():N}";
+        var stagingPrefix =
+            $".staging/{RootFolder}/{accountName}/{recoveryMonth}/{normalizedId}";
         return new RecoverySetLocation(
             accountName,
             normalizedId,
@@ -56,6 +64,59 @@ public sealed class RecoverySetStorage
 
     public static string GetRecoverySetPrefix(string accountName, string month) =>
         $"{RootFolder}/{accountName}/{month}";
+
+    public Task<BackupBlobOperationLease> AcquireOperationLeaseAsync(
+        RecoverySetLocation location,
+        BackupOperationDescriptor descriptor,
+        DateTimeOffset startedUtc,
+        CosmosLab.Common.LtrResumeSettings resume,
+        CancellationToken cancellationToken) =>
+        BackupBlobOperationLease.AcquireAsync(
+            primary.GetBlobContainerClient(containerName),
+            $".leases/{RootFolder}/{location.AccountName}/{location.Month}/{location.BackupId}",
+            descriptor,
+            startedUtc,
+            resume.LeaseDurationSeconds,
+            logger,
+            cancellationToken);
+
+    public async Task TryDeleteCompletedOperationMarkerAsync(
+        RecoverySetLocation location,
+        BackupOperationDescriptor descriptor,
+        CancellationToken cancellationToken)
+    {
+        var marker = primary.GetBlobContainerClient(containerName).GetBlobClient(
+            $".leases/{RootFolder}/{location.AccountName}/{location.Month}/{location.BackupId}/operation.json");
+        try
+        {
+            var content = (await marker.DownloadContentAsync(cancellationToken)).Value.Content;
+            var checkpoint = JsonSerializer.Deserialize<RecoverySetOperationCheckpoint>(
+                content, LtrJson.Options);
+            if (checkpoint is null ||
+                !string.Equals(
+                    checkpoint.Fingerprint, descriptor.Fingerprint, StringComparison.Ordinal))
+            {
+                logger.Warning(
+                    "Completed backup left an unrelated operation marker. Marker={Marker}",
+                    marker.Uri);
+                return;
+            }
+            await marker.DeleteIfExistsAsync(
+                cancellationToken: cancellationToken);
+            logger.Information(
+                "Completed backup operation marker cleaned. BackupId={BackupId} Marker={Marker}",
+                location.BackupId, marker.Uri);
+        }
+        catch (RequestFailedException error) when (error.Status is 404)
+        {
+        }
+        catch (RequestFailedException error) when (error.Status is 409 or 412)
+        {
+            logger.Information(
+                "Completed backup operation marker is still leased and will be cleaned later. BackupId={BackupId}",
+                location.BackupId);
+        }
+    }
 
     public async Task<LtrExportResult?> ReadCompletedResultAsync(
         RecoverySetLocation location,
@@ -286,7 +347,10 @@ public sealed class RecoverySetStorage
         return parsedMonth < cutoff;
     }
 
-    public async Task PrepareAsync(RecoverySetLocation location, CancellationToken cancellationToken)
+    public async Task PrepareAsync(
+        RecoverySetLocation location,
+        bool reset,
+        CancellationToken cancellationToken)
     {
         var container = primary.GetBlobContainerClient(containerName);
         if (await container.GetBlobClient(location.CompletedMarkerPath).ExistsAsync(cancellationToken))
@@ -295,13 +359,17 @@ public sealed class RecoverySetStorage
                 $"A completed recovery set already exists for {location.AccountName}/{location.Month}. " +
                 "Refusing to overwrite it without an explicit retention/cleanup operation.");
         }
-        await DeletePrefixAsync(container, location.FinalPrefix, cancellationToken);
-        await DeletePrefixAsync(container, location.StagingPrefix, cancellationToken);
-        await container.GetBlobClient($"{location.StagingPrefix}/status/STAGING")
-            .UploadAsync(
-                BinaryData.FromString($"Staging {location.BackupId}{Environment.NewLine}"),
-                overwrite: true,
-                cancellationToken: cancellationToken);
+        var status = container.GetBlobClient(
+            $"{location.StagingPrefix}/status/STAGING");
+        if (reset || !await status.ExistsAsync(cancellationToken))
+        {
+            await DeletePrefixAsync(container, location.FinalPrefix, cancellationToken);
+            await DeletePrefixAsync(container, location.StagingPrefix, cancellationToken);
+        }
+        await status.UploadAsync(
+            BinaryData.FromString($"Staging {location.BackupId}{Environment.NewLine}"),
+            overwrite: true,
+            cancellationToken: cancellationToken);
         logger.Information(
             "Prepared recovery set {BackupId}; staging={StagingPrefix}; final={FinalPrefix}",
             location.BackupId, location.StagingPrefix, location.FinalPrefix);
@@ -316,11 +384,7 @@ public sealed class RecoverySetStorage
         foreach (var file in files)
         {
             var blobName = $"{location.StagingPrefix}/{file.RelativePath}";
-            await using var stream = File.OpenRead(file.LocalPath);
-            await container.GetBlobClient(blobName).UploadAsync(
-                stream,
-                overwrite: true,
-                cancellationToken: cancellationToken);
+            await uploader.UploadAsync(container, blobName, file, cancellationToken);
         }
         await VerifyFilesAsync(
             container, location.StagingPrefix, files, "staging", cancellationToken);
@@ -340,10 +404,8 @@ public sealed class RecoverySetStorage
 
         foreach (var file in files)
         {
-            var staged = container.GetBlobClient($"{location.StagingPrefix}/{file.RelativePath}");
-            var final = container.GetBlobClient($"{location.FinalPrefix}/{file.RelativePath}");
-            await using var stream = await staged.OpenReadAsync(cancellationToken: cancellationToken);
-            await final.UploadAsync(stream, overwrite: true, cancellationToken: cancellationToken);
+            var finalBlobName = $"{location.FinalPrefix}/{file.RelativePath}";
+            await uploader.UploadAsync(container, finalBlobName, file, cancellationToken);
         }
         await VerifyFilesAsync(
             container, location.FinalPrefix, files, "primary", cancellationToken);
@@ -444,6 +506,14 @@ public sealed class RecoverySetStorage
             location.BackupId, location.FinalPrefix);
     }
 
+    public Task DeleteStagingAsync(
+        RecoverySetLocation location,
+        CancellationToken cancellationToken) =>
+        DeletePrefixAsync(
+            primary.GetBlobContainerClient(containerName),
+            location.StagingPrefix,
+            cancellationToken);
+
     public async Task DeleteExpiredRecoverySetsAsync(
         string accountName,
         DateTimeOffset now,
@@ -501,7 +571,7 @@ public sealed class RecoverySetStorage
         }
     }
 
-    private static async Task VerifyFilesAsync(
+    private async Task VerifyFilesAsync(
         BlobContainerClient container,
         string prefix,
         IReadOnlyList<LocalRecoveryFile> files,
@@ -518,6 +588,16 @@ public sealed class RecoverySetStorage
                 throw new InvalidDataException(
                     $"{location} blob size mismatch for '{file.RelativePath}': " +
                     $"expected {file.ByteCount}, found {properties.Value.ContentLength}.");
+            }
+            if (properties.Value.Metadata.TryGetValue("ltrsha256", out var committedHash) &&
+                string.Equals(committedHash, file.Sha256, StringComparison.Ordinal) &&
+                properties.Value.Metadata.TryGetValue("ltrbytecount", out var committedSize) &&
+                committedSize == file.ByteCount.ToString(CultureInfo.InvariantCulture))
+            {
+                logger.Information(
+                    "Remote blob verified from committed upload metadata. File={File} Location={Location}",
+                    file.RelativePath, location);
+                continue;
             }
             var localHash = file.Sha256;
             var downloadedPath = Path.GetTempFileName();

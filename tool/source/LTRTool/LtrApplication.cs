@@ -1,6 +1,7 @@
 using Azure.Core;
 using CosmosLab.Common;
 using Serilog;
+using Serilog.Context;
 
 namespace CosmosLab.LTRTool;
 
@@ -24,6 +25,7 @@ public sealed class LtrApplication : IAsyncDisposable
         var resolution = runtime.Resolution;
         var credential = runtime.Credential;
         var workingDirectory = runtime.WorkingDirectory;
+        var resume = runtime.Resume;
         var throttle = new RequestChargeThrottle(options.MaxRuPerSecond);
         var metadata = new CosmosMetadataService(
             new ArmThroughputMetadataService(cloud, credential, logger),
@@ -45,7 +47,8 @@ public sealed class LtrApplication : IAsyncDisposable
                 target.ReplicaBlobEndpoint,
                 credential,
                 target.BlobContainerName,
-                logger);
+                logger,
+                resume);
             var existingLocation = RecoverySetStorage.CreateLocation(
                 target.AccountName,
                 backupId,
@@ -60,38 +63,122 @@ public sealed class LtrApplication : IAsyncDisposable
             if (existing is not null)
             {
                 results.Add(existing);
+                var completedDescriptor = CreateOperationDescriptor(
+                    existingLocation, target, options.CloudName);
+                await existingStorage.TryDeleteCompletedOperationMarkerAsync(
+                    existingLocation, completedDescriptor, cancellationToken);
+                BackupCheckpointStore.TryDeleteIfUnlocked(
+                    workingDirectory,
+                    resume,
+                    completedDescriptor,
+                    logger);
                 continue;
             }
-            var targetWorkRoot = Path.Combine(
-                workingDirectory,
-                $"ltr-{DateTimeOffset.UtcNow:yyyyMMddTHHmmssZ}-{Guid.NewGuid():N}",
-                target.AccountName);
-            Directory.CreateDirectory(targetWorkRoot);
+            var descriptor = CreateOperationDescriptor(
+                existingLocation, target, options.CloudName);
+            var operationLocation = resume.Enabled
+                ? existingLocation
+                : existingLocation with
+                {
+                    StagingPrefix =
+                        $"{existingLocation.StagingPrefix}/one-shot-{Guid.NewGuid():N}"
+                };
+            var checkpointBase = resume.Enabled
+                ? workingDirectory
+                : Path.Combine(
+                    workingDirectory,
+                    $".ltr-one-shot-{DateTimeOffset.UtcNow:yyyyMMddTHHmmssZ}-{Guid.NewGuid():N}");
+            var checkpointSettings = resume.Enabled
+                ? resume
+                : resume with
+                {
+                    Enabled = true,
+                    StateDirectory = ".ltr-checkpoint"
+                };
+            BackupCheckpointStore? checkpoints = null;
+            BackupBlobOperationLease? blobLease = null;
             AccountExportResult export;
+            var completed = false;
             try
             {
+                if (resume.Enabled)
+                {
+                    blobLease = await existingStorage.AcquireOperationLeaseAsync(
+                        existingLocation,
+                        descriptor,
+                        startedForTarget,
+                        resume,
+                        cancellationToken);
+                }
+                var operationStartedUtc = blobLease?.StartedUtc ?? startedForTarget;
+                checkpoints = BackupCheckpointStore.Create(
+                    checkpointBase,
+                    checkpointSettings,
+                    descriptor,
+                    logger,
+                    operationStartedUtc);
+                using var backupIdLogContext = LogContext.PushProperty(
+                    "backupId", descriptor.BackupId);
+                using var operationLogContext = LogContext.PushProperty(
+                    "operationFingerprint", checkpoints.Fingerprint);
+                var targetWorkRoot = checkpoints.OperationRoot;
                 logger.Information(
                     "Starting LTR full export. Account={Account} Api={Api} Database={Database} " +
                     "Containers={Containers} Parallelism={Parallelism} MaxRuPerSecond={MaxRuPerSecond} " +
-                    "WorkingDirectory={WorkingDirectory}",
+                    "WorkingDirectory={WorkingDirectory} ResumeEnabled={ResumeEnabled} " +
+                    "OperationFingerprint={OperationFingerprint}",
                     target.AccountName, target.Api, target.DatabaseName,
-                    target.Resources, options.Parallelism, options.MaxRuPerSecond, workingDirectory);
+                    target.Resources, options.Parallelism, options.MaxRuPerSecond,
+                    workingDirectory, resume.Enabled, checkpoints.Fingerprint);
                 export = target.Api switch
                 {
                     LtrApi.NoSql => await noSqlExporter.ExportAsync(
-                        target, options, credential, targetWorkRoot, cancellationToken),
+                        target, options, credential, targetWorkRoot, checkpoints, cancellationToken),
                     LtrApi.Gremlin => await gremlinExporter.ExportAsync(
-                        target, options, cloud, credential, targetWorkRoot, cancellationToken),
+                        target, options, cloud, credential, targetWorkRoot, checkpoints, cancellationToken),
                     _ => throw new InvalidOperationException($"Unsupported target API: {target.Api}")
                 };
+                blobLease?.ThrowIfLost();
                 results.Add(await finalizer.FinalizeAsync(
-                    export, options, targetWorkRoot, cancellationToken));
+                    export,
+                    options,
+                    targetWorkRoot,
+                    operationLocation,
+                    resume,
+                    blobLease,
+                    cancellationToken));
+                blobLease?.ThrowIfLost();
+                blobLease?.MarkCompleted();
+                completed = true;
             }
             finally
             {
-                if (Directory.Exists(targetWorkRoot))
+                var operationRoot = checkpoints?.OperationRoot;
+                if (checkpoints is not null)
                 {
-                    Directory.Delete(targetWorkRoot, recursive: true);
+                    await checkpoints.DisposeAsync();
+                }
+                if (blobLease is not null)
+                {
+                    await blobLease.DisposeAsync();
+                }
+                if (!resume.Enabled && !completed)
+                {
+                    await existingStorage.DeleteStagingAsync(
+                        operationLocation, CancellationToken.None);
+                }
+                if ((!resume.Enabled || completed) &&
+                    operationRoot is not null &&
+                    Directory.Exists(operationRoot))
+                {
+                    Directory.Delete(operationRoot, recursive: true);
+                    logger.Information(
+                        "Backup local checkpoint cleaned after completion. OperationRoot={OperationRoot}",
+                        operationRoot);
+                }
+                if (!resume.Enabled && Directory.Exists(checkpointBase))
+                {
+                    Directory.Delete(checkpointBase, recursive: true);
                 }
             }
         }
@@ -146,8 +233,30 @@ public sealed class LtrApplication : IAsyncDisposable
         var credential = cloud.CreateCredential(
             options.ManagedIdentityClientId ?? configuration.Backup?.ManagedIdentityClientId);
         return new LtrRuntimeContext(
-            cloud, resolution, credential, options.ResolveWorkingDirectory(configuration));
+            cloud,
+            resolution,
+            credential,
+            options.ResolveWorkingDirectory(configuration),
+            configuration.Backup?.Resume ?? new CosmosLab.Common.LtrResumeSettings());
     }
+
+    private static BackupOperationDescriptor CreateOperationDescriptor(
+        RecoverySetLocation location,
+        LtrTarget target,
+        string cloudName) =>
+        new(
+            RecoverySetSchema.CurrentVersion,
+            location.BackupId,
+            location.Month,
+            target.Api.ToString(),
+            target.AccountName,
+            target.AccountResourceId,
+            target.DataEndpoint,
+            target.DatabaseName,
+            target.Resources,
+            target.PrimaryBlobEndpoint,
+            target.BlobContainerName,
+            cloudName);
 
     public ValueTask DisposeAsync()
     {
@@ -166,4 +275,5 @@ public sealed record LtrRuntimeContext(
     CloudEnvironment Cloud,
     TargetResolution Resolution,
     TokenCredential Credential,
-    string WorkingDirectory);
+    string WorkingDirectory,
+    CosmosLab.Common.LtrResumeSettings Resume);

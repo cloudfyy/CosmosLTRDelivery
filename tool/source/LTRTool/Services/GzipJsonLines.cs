@@ -6,29 +6,6 @@ namespace CosmosLab.LTRTool;
 
 public static class GzipJsonLines
 {
-    public static async Task<GzipJsonLineWriter> CreateWriterAsync(
-        string path,
-        CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var file = new FileStream(
-            path, FileMode.Create, FileAccess.Write, FileShare.None,
-            4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        try
-        {
-            var gzip = new GZipStream(file, CompressionLevel.SmallestSize);
-            var writer = new StreamWriter(
-                gzip, new UTF8Encoding(false), 4096, leaveOpen: false);
-            return new GzipJsonLineWriter(writer);
-        }
-        catch
-        {
-            await file.DisposeAsync();
-            throw;
-        }
-    }
-
     public static async Task WriteAsync(
         string path,
         IEnumerable<string> lines,
@@ -41,6 +18,72 @@ public static class GzipJsonLines
         foreach (var line in lines)
         {
             await writer.WriteLineAsync(line.AsMemory(), cancellationToken);
+        }
+    }
+
+    public static async Task ConcatenateAsync(
+        string path,
+        IEnumerable<string> memberPaths,
+        CancellationToken cancellationToken = default)
+    {
+        var directory = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(directory);
+        var temporaryPath = Path.Combine(
+            directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await using (var output = new FileStream(
+                temporaryPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                64 * 1024,
+                FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                foreach (var memberPath in memberPaths)
+                {
+                    await using var input = new FileStream(
+                        memberPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        64 * 1024,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    await input.CopyToAsync(output, cancellationToken);
+                }
+                await output.FlushAsync(cancellationToken);
+            }
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
+        }
+    }
+
+    public static async Task WriteAtomicallyAsync(
+        string path,
+        IEnumerable<string> lines,
+        CancellationToken cancellationToken = default)
+    {
+        var directory = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(directory);
+        var temporaryPath = Path.Combine(
+            directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            await WriteAsync(temporaryPath, lines, cancellationToken);
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath))
+            {
+                File.Delete(temporaryPath);
+            }
         }
     }
 
@@ -69,21 +112,4 @@ public static class GzipJsonLines
         }
     }
 
-    public sealed class GzipJsonLineWriter : IAsyncDisposable
-    {
-        private readonly StreamWriter writer;
-
-        internal GzipJsonLineWriter(StreamWriter writer)
-        {
-            this.writer = writer;
-        }
-
-        public Task WriteLineAsync(string line, CancellationToken cancellationToken = default) =>
-            writer.WriteLineAsync(line.AsMemory(), cancellationToken);
-
-        public async ValueTask DisposeAsync()
-        {
-            await writer.DisposeAsync();
-        }
-    }
 }

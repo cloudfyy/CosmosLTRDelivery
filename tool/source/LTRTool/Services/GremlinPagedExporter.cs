@@ -25,12 +25,13 @@ public sealed class GremlinPagedExporter(
         string database,
         string graph,
         string workRoot,
+        BackupCheckpointStore? checkpoints = null,
         CancellationToken cancellationToken = default) =>
         ExportAsync(
             client,
             GremlinRecoveryFormat.BuildVertexQuery,
             row => GremlinRecoveryFormat.NormalizeVertex(row, partitionKeyProperty),
-            database, graph, "vertices", workRoot, cancellationToken);
+            database, graph, "vertices", workRoot, checkpoints, cancellationToken);
 
     public Task<GremlinPageExport> ExportEdgesAsync(
         GremlinClient client,
@@ -38,13 +39,14 @@ public sealed class GremlinPagedExporter(
         string database,
         string graph,
         string workRoot,
+        BackupCheckpointStore? checkpoints = null,
         CancellationToken cancellationToken = default) =>
         ExportAsync(
             client,
             (skip, count) => GremlinRecoveryFormat.BuildEdgeQuery(
                 partitionKeyProperty, skip, count),
             GremlinRecoveryFormat.NormalizeEdge,
-            database, graph, "edges", workRoot, cancellationToken);
+            database, graph, "edges", workRoot, checkpoints, cancellationToken);
 
     public async Task<GremlinPageExport> ExportAsync(
         string database,
@@ -54,6 +56,7 @@ public sealed class GremlinPagedExporter(
         Func<int, int, Task<GremlinQueryPage>> readPageAsync,
         Func<JsonElement, string> normalize,
         int pageSize = DefaultPageSize,
+        BackupCheckpointStore? checkpoints = null,
         CancellationToken cancellationToken = default)
     {
         if (kind is not ("vertices" or "edges"))
@@ -64,11 +67,33 @@ public sealed class GremlinPagedExporter(
         {
             throw new ArgumentOutOfRangeException(nameof(pageSize));
         }
-        var files = new List<LocalRecoveryFile>();
-        var labelCounts = new SortedDictionary<string, long>(StringComparer.Ordinal);
-        long itemCount = 0;
-        double requestCharge = 0;
-        for (var skip = 0; ; skip = checked(skip + pageSize))
+        var relativePrefix = $"data/{database}/{graph}/{kind}/";
+        var checkpointScope = $"gremlin:{database}:{graph}:{kind}";
+        var files = checkpoints is null
+            ? []
+            : (await checkpoints.GetFilesAsync(relativePrefix, cancellationToken)).ToList();
+        GremlinExportCheckpoint? state = checkpoints is null
+            ? null
+            : await checkpoints.GetCheckpointAsync<GremlinExportCheckpoint>(
+                checkpointScope, cancellationToken: cancellationToken);
+        if (state is not null &&
+            (state.SchemaVersion != 1 ||
+             state.PageSize != pageSize ||
+             state.NextSkip != state.ItemCount ||
+             files.Count != checked((state.ItemCount + pageSize - 1) / pageSize)))
+        {
+            await checkpoints!.ResetAsync(checkpointScope, relativePrefix, cancellationToken);
+            state = null;
+            files = [];
+        }
+        var labelCounts = state?.LabelCounts.ToDictionary(
+            entry => entry.Key, entry => entry.Value, StringComparer.Ordinal) ??
+            new Dictionary<string, long>(StringComparer.Ordinal);
+        long itemCount = state?.ItemCount ?? 0;
+        double requestCharge = state?.RequestCharge ?? 0;
+        var skip = state?.NextSkip ?? 0;
+        var complete = state?.Complete ?? false;
+        for (; !complete; skip = checked(skip + pageSize))
         {
             var page = await readPageAsync(skip, pageSize);
             if (page.Rows.Length > pageSize || !double.IsFinite(page.RequestCharge) ||
@@ -79,45 +104,65 @@ public sealed class GremlinPagedExporter(
             requestCharge += page.RequestCharge;
             if (page.Rows.Length == 0)
             {
+                state = new GremlinExportCheckpoint(
+                    1, pageSize, skip, itemCount, requestCharge, labelCounts, true);
+                if (checkpoints is not null)
+                {
+                    await checkpoints.SetCheckpointAsync(
+                        checkpointScope, state, cancellationToken: cancellationToken);
+                }
+                complete = true;
                 break;
             }
             var part = files.Count + 1;
-            var relativePath = $"data/{database}/{graph}/{kind}/part-{part:D5}.json.gz";
+            var relativePath = $"{relativePrefix}part-{part:D5}.json.gz";
             var localPath = Path.Combine(
                 workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
-            await using (var writer = await GzipJsonLines.CreateWriterAsync(
-                localPath, cancellationToken))
+            var normalizedLines = new List<string>(page.Rows.Length);
+            foreach (var row in page.Rows)
             {
-                foreach (var row in page.Rows)
+                try
                 {
-                    string normalized;
-                    try
-                    {
-                        normalized = normalize(row);
-                    }
-                    catch (InvalidDataException error)
-                    {
-                        throw new InvalidDataException(
-                            $"{error.Message} Kind={kind}, page={part}, item={itemCount + 1}.",
-                            error);
-                    }
-                    await writer.WriteLineAsync(normalized, cancellationToken);
+                    var normalized = normalize(row);
+                    normalizedLines.Add(normalized);
                     using var record = JsonDocument.Parse(normalized);
                     var label = record.RootElement.GetProperty("label").GetString()!;
                     labelCounts[label] = labelCounts.GetValueOrDefault(label) + 1;
                     itemCount++;
                 }
+                catch (InvalidDataException error)
+                {
+                    throw new InvalidDataException(
+                        $"{error.Message} Kind={kind}, page={part}, " +
+                        $"item={itemCount + 1}.", error);
+                }
             }
+            await GzipJsonLines.WriteAtomicallyAsync(
+                localPath, normalizedLines, cancellationToken);
             var recordFile = await FileIntegrity.CreateRecordAsync(
                 relativePath, workRoot, page.Rows.LongLength,
                 page.RequestCharge, cancellationToken);
             files.Add(recordFile);
+            complete = page.Rows.Length < pageSize;
+            state = new GremlinExportCheckpoint(
+                1,
+                pageSize,
+                checked(skip + page.Rows.Length),
+                itemCount,
+                requestCharge,
+                labelCounts,
+                complete);
+            if (checkpoints is not null)
+            {
+                await checkpoints.RecordFileAndCheckpointAsync(
+                    recordFile, checkpointScope, state, cancellationToken: cancellationToken);
+            }
             logger.Information(
                 "Gremlin export page completed. Database={Database} Graph={Graph} Kind={Kind} " +
                 "Part={Part} Skip={Skip} Rows={Rows} Bytes={Bytes} RequestCharge={RequestCharge}",
                 database, graph, kind, part, skip, page.Rows.Length,
                 recordFile.ByteCount, page.RequestCharge);
-            if (page.Rows.Length < pageSize)
+            if (complete)
             {
                 break;
             }
@@ -137,6 +182,7 @@ public sealed class GremlinPagedExporter(
         string graph,
         string kind,
         string workRoot,
+        BackupCheckpointStore? checkpoints,
         CancellationToken cancellationToken) =>
         ExportAsync(
             database,
@@ -147,5 +193,6 @@ public sealed class GremlinPagedExporter(
                 client, query(skip, count), cancellationToken),
             normalize,
             DefaultPageSize,
+            checkpoints,
             cancellationToken);
 }
