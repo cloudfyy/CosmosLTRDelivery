@@ -80,42 +80,180 @@ public sealed class RecoverySetStorage
             logger,
             cancellationToken);
 
-    public async Task TryDeleteCompletedOperationMarkerAsync(
+    public async Task CleanupCompletedOperationAsync(
         RecoverySetLocation location,
         BackupOperationDescriptor descriptor,
+        CosmosLab.Common.LtrResumeSettings resume,
         CancellationToken cancellationToken)
     {
+        var container = primary.GetBlobContainerClient(containerName);
+        await DeletePrefixAsync(container, location.StagingPrefix, cancellationToken);
         var marker = primary.GetBlobContainerClient(containerName).GetBlobClient(
             $".leases/{RootFolder}/{location.AccountName}/{location.Month}/{location.BackupId}/operation.json");
+        RecoverySetOperationCheckpoint? checkpoint;
         try
         {
             var content = (await marker.DownloadContentAsync(cancellationToken)).Value.Content;
-            var checkpoint = JsonSerializer.Deserialize<RecoverySetOperationCheckpoint>(
+            checkpoint = JsonSerializer.Deserialize<RecoverySetOperationCheckpoint>(
                 content, LtrJson.Options);
-            if (checkpoint is null ||
-                !string.Equals(
-                    checkpoint.Fingerprint, descriptor.Fingerprint, StringComparison.Ordinal))
-            {
-                logger.Warning(
-                    "Completed backup left an unrelated operation marker. Marker={Marker}",
-                    marker.Uri);
-                return;
-            }
-            await marker.DeleteIfExistsAsync(
-                cancellationToken: cancellationToken);
-            logger.Information(
-                "Completed backup operation marker cleaned. BackupId={BackupId} Marker={Marker}",
-                location.BackupId, marker.Uri);
         }
         catch (RequestFailedException error) when (error.Status is 404)
         {
+            logger.Information(
+                "Completed backup staging residual cleaned. BackupId={BackupId} StagingPrefix={StagingPrefix}",
+                location.BackupId, location.StagingPrefix);
+            return;
         }
-        catch (RequestFailedException error) when (error.Status is 409 or 412)
+        if (checkpoint is null ||
+            !string.Equals(
+                checkpoint.Fingerprint, descriptor.Fingerprint, StringComparison.Ordinal))
+        {
+            logger.Warning(
+                "Completed backup left an unrelated operation marker. Marker={Marker}",
+                marker.Uri);
+            return;
+        }
+        if (!TryParseStartedUtc(checkpoint.StartedUtc, out var startedUtc))
+        {
+            logger.Warning(
+                "Completed backup operation marker has an invalid start time and was not deleted. Marker={Marker}",
+                marker.Uri);
+            return;
+        }
+        await using var lease = await BackupBlobOperationLease.TryAcquireExistingAsync(
+            marker,
+            startedUtc,
+            resume.LeaseDurationSeconds,
+            logger,
+            cancellationToken);
+        if (lease is null)
         {
             logger.Information(
-                "Completed backup operation marker is still leased and will be cleaned later. BackupId={BackupId}",
+                "Completed backup operation marker is active and will be cleaned later. BackupId={BackupId}",
                 location.BackupId);
+            return;
         }
+        var verified = await ReadOperationCheckpointAsync(marker, cancellationToken);
+        if (verified != checkpoint)
+        {
+            logger.Warning(
+                "Completed backup operation marker changed while cleanup was acquiring its lease. Marker={Marker}",
+                marker.Uri);
+            return;
+        }
+        await lease.CompleteAsync(cancellationToken);
+        logger.Information(
+            "Completed backup operation marker and staging residual cleaned. BackupId={BackupId} Marker={Marker}",
+            location.BackupId, marker.Uri);
+    }
+
+    public async Task<int> CleanupExpiredOperationsAsync(
+        string workingDirectory,
+        string accountName,
+        DateTimeOffset now,
+        CosmosLab.Common.LtrResumeSettings resume,
+        CancellationToken cancellationToken)
+    {
+        if (!resume.Enabled)
+        {
+            return 0;
+        }
+        resume.Validate("Backup");
+        var container = primary.GetBlobContainerClient(containerName);
+        var markerPrefix = $".leases/{RootFolder}/{accountName}/";
+        var markerNames = new List<string>();
+        await foreach (var blob in container.GetBlobsAsync(
+            traits: BlobTraits.None,
+            states: BlobStates.None,
+            prefix: markerPrefix,
+            cancellationToken: cancellationToken))
+        {
+            if (blob.Name.EndsWith("/operation.json", StringComparison.Ordinal))
+            {
+                markerNames.Add(blob.Name);
+            }
+        }
+
+        var cleaned = 0;
+        var cutoff = now.AddDays(-resume.StaleOperationRetentionDays);
+        foreach (var markerName in markerNames)
+        {
+            if (!TryParseOperationMarkerPath(
+                    markerPrefix, markerName, accountName, out var month, out var backupId))
+            {
+                logger.Warning(
+                    "Unrecognized Blob operation marker was skipped. Marker={Marker}",
+                    markerName);
+                continue;
+            }
+            var marker = container.GetBlobClient(markerName);
+            var checkpoint = await ReadOperationCheckpointAsync(marker, cancellationToken);
+            if (checkpoint is null)
+            {
+                continue;
+            }
+            if (!TryValidateOperationCheckpoint(
+                    checkpoint, accountName, month, backupId, out var startedUtc))
+            {
+                logger.Warning(
+                    "Invalid Blob operation marker was skipped. Marker={Marker}",
+                    markerName);
+                continue;
+            }
+            if (startedUtc > cutoff)
+            {
+                continue;
+            }
+
+            await using var lease = await BackupBlobOperationLease.TryAcquireExistingAsync(
+                marker,
+                startedUtc,
+                resume.LeaseDurationSeconds,
+                logger,
+                cancellationToken);
+            if (lease is null)
+            {
+                logger.Information(
+                    "Expired backup operation is still leased and was not cleaned. " +
+                    "BackupId={BackupId} Marker={Marker}",
+                    checkpoint.BackupId, markerName);
+                continue;
+            }
+            lease.ThrowIfLost();
+            var verified = await ReadOperationCheckpointAsync(marker, cancellationToken);
+            if (verified != checkpoint ||
+                !TryValidateOperationCheckpoint(
+                    verified, accountName, month, backupId, out var verifiedStarted) ||
+                verifiedStarted > cutoff)
+            {
+                logger.Warning(
+                    "Blob operation marker changed during expired-cleanup lease acquisition. Marker={Marker}",
+                    markerName);
+                continue;
+            }
+            if (!BackupCheckpointStore.TryDeleteExpiredIfUnlocked(
+                    workingDirectory, resume, verified, now, logger))
+            {
+                logger.Information(
+                    "Expired backup operation retained because its local checkpoint could not be safely cleaned. " +
+                    "BackupId={BackupId} Marker={Marker}",
+                    verified.BackupId, markerName);
+                continue;
+            }
+            var location = CreateLocation(
+                accountName, backupId, verifiedStarted, month);
+            await DeletePrefixAsync(
+                container, location.StagingPrefix, cancellationToken);
+            lease.ThrowIfLost();
+            await lease.CompleteAsync(cancellationToken);
+            cleaned++;
+            logger.Information(
+                "Expired backup Blob operation cleaned. BackupId={BackupId} " +
+                "StartedUtc={StartedUtc} RetentionDays={RetentionDays}",
+                verified.BackupId, verified.StartedUtc,
+                resume.StaleOperationRetentionDays);
+        }
+        return cleaned;
     }
 
     public async Task<LtrExportResult?> ReadCompletedResultAsync(
@@ -347,6 +485,88 @@ public sealed class RecoverySetStorage
         return parsedMonth < cutoff;
     }
 
+    private async Task<RecoverySetOperationCheckpoint?> ReadOperationCheckpointAsync(
+        BlobClient marker,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var content = (await marker.DownloadContentAsync(cancellationToken))
+                .Value.Content;
+            return JsonSerializer.Deserialize<RecoverySetOperationCheckpoint>(
+                content, LtrJson.Options);
+        }
+        catch (RequestFailedException error) when (error.Status == 404)
+        {
+            return null;
+        }
+        catch (JsonException error)
+        {
+            logger.Warning(
+                error,
+                "Blob operation marker is invalid and cannot be cleaned automatically. Marker={Marker}",
+                marker.Name);
+            return null;
+        }
+    }
+
+    private static bool TryParseOperationMarkerPath(
+        string markerPrefix,
+        string markerName,
+        string accountName,
+        out string month,
+        out string backupId)
+    {
+        month = string.Empty;
+        backupId = string.Empty;
+        if (!markerName.StartsWith(markerPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var parts = markerName[markerPrefix.Length..]
+            .Split('/', StringSplitOptions.None);
+        if (parts.Length != 3 ||
+            parts[2] != "operation.json" ||
+            !DateOnly.TryParseExact(
+                parts[0], "yyyy-MM", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out _) ||
+            !parts[1].EndsWith($"-{parts[0]}", StringComparison.Ordinal) ||
+            string.IsNullOrWhiteSpace(accountName))
+        {
+            return false;
+        }
+        month = parts[0];
+        backupId = parts[1];
+        return true;
+    }
+
+    private static bool TryValidateOperationCheckpoint(
+        RecoverySetOperationCheckpoint checkpoint,
+        string accountName,
+        string month,
+        string backupId,
+        out DateTimeOffset startedUtc)
+    {
+        startedUtc = default;
+        return checkpoint.SchemaVersion == 1 &&
+            checkpoint.AccountName == accountName &&
+            checkpoint.BackupId == backupId &&
+            checkpoint.Api is "NoSql" or "Gremlin" &&
+            checkpoint.Fingerprint is { Length: 64 } fingerprint &&
+            fingerprint.All(Uri.IsHexDigit) &&
+            backupId.EndsWith($"-{month}", StringComparison.Ordinal) &&
+            TryParseStartedUtc(checkpoint.StartedUtc, out startedUtc);
+    }
+
+    private static bool TryParseStartedUtc(
+        string value,
+        out DateTimeOffset startedUtc) =>
+        DateTimeOffset.TryParse(
+            value,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out startedUtc);
+
     public async Task PrepareAsync(
         RecoverySetLocation location,
         bool reset,
@@ -559,7 +779,7 @@ public sealed class RecoverySetStorage
         var names = new List<string>();
         await foreach (var blob in container.GetBlobsAsync(
             traits: BlobTraits.None,
-            states: BlobStates.None,
+            states: BlobStates.Uncommitted,
             prefix: $"{prefix.TrimEnd('/')}/",
             cancellationToken: cancellationToken))
         {

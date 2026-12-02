@@ -16,7 +16,6 @@ public sealed class BackupBlobOperationLease : IAsyncDisposable
     private readonly ILogger logger;
     private readonly Task renewalTask;
     private Exception? failure;
-    private bool completed;
     private bool disposed;
 
     private BackupBlobOperationLease(
@@ -117,7 +116,51 @@ public sealed class BackupBlobOperationLease : IAsyncDisposable
         }
     }
 
-    public void MarkCompleted() => completed = true;
+    public static async Task<BackupBlobOperationLease?> TryAcquireExistingAsync(
+        BlobClient marker,
+        DateTimeOffset startedUtc,
+        int leaseDurationSeconds,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        var leaseClient = marker.GetBlobLeaseClient();
+        try
+        {
+            var duration = TimeSpan.FromSeconds(leaseDurationSeconds);
+            var response = await leaseClient.AcquireAsync(
+                duration, conditions: null, cancellationToken);
+            return new BackupBlobOperationLease(
+                marker,
+                leaseClient,
+                response.Value.LeaseId,
+                duration,
+                startedUtc,
+                false,
+                logger);
+        }
+        catch (RequestFailedException error) when (
+            error.Status is 404 or 409 or 412)
+        {
+            return null;
+        }
+    }
+
+    public async Task CompleteAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfLost();
+        renewalCancellation.Cancel();
+        await renewalTask;
+        try
+        {
+            await marker.DeleteAsync(
+                DeleteSnapshotsOption.IncludeSnapshots,
+                new BlobRequestConditions { LeaseId = LeaseId },
+                cancellationToken);
+        }
+        catch (RequestFailedException error) when (error.Status == 404)
+        {
+        }
+    }
 
     public void ThrowIfLost()
     {
@@ -184,10 +227,6 @@ public sealed class BackupBlobOperationLease : IAsyncDisposable
         catch (RequestFailedException error) when (
             error.Status is 404 or 409 or 412)
         {
-        }
-        if (completed)
-        {
-            await marker.DeleteIfExistsAsync();
         }
     }
 }

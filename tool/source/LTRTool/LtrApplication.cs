@@ -71,6 +71,15 @@ public sealed class LtrApplication : IAsyncDisposable
                 options.RequireReplica,
                 TimeSpan.FromMinutes(10),
                 cancellationToken);
+            if (resume.Enabled)
+            {
+                await existingStorage.CleanupExpiredOperationsAsync(
+                    workingDirectory,
+                    target.AccountName,
+                    DateTimeOffset.UtcNow,
+                    resume,
+                    cancellationToken);
+            }
             if (existing is not null)
             {
                 ValidateCompletedChangeFeedMode(target, existing.Manifest, runtime);
@@ -78,8 +87,8 @@ public sealed class LtrApplication : IAsyncDisposable
                 var completedDescriptor = CreateOperationDescriptor(
                     existingLocation, target, options.CloudName, resume,
                     runtime.NoSqlChangeFeedMode);
-                await existingStorage.TryDeleteCompletedOperationMarkerAsync(
-                    existingLocation, completedDescriptor, cancellationToken);
+                await existingStorage.CleanupCompletedOperationAsync(
+                    existingLocation, completedDescriptor, resume, cancellationToken);
                 BackupCheckpointStore.TryDeleteIfUnlocked(
                     workingDirectory,
                     resume,
@@ -162,7 +171,10 @@ public sealed class LtrApplication : IAsyncDisposable
                     blobLease,
                     cancellationToken));
                 blobLease?.ThrowIfLost();
-                blobLease?.MarkCompleted();
+                if (blobLease is not null)
+                {
+                    await blobLease.CompleteAsync(cancellationToken);
+                }
                 completed = true;
             }
             finally

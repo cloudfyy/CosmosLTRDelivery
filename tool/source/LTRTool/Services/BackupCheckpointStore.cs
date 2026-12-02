@@ -84,6 +84,154 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         return true;
     }
 
+    public static bool TryDeleteExpiredIfUnlocked(
+        string workingDirectory,
+        CosmosLab.Common.LtrResumeSettings resume,
+        RecoverySetOperationCheckpoint checkpoint,
+        DateTimeOffset now,
+        ILogger logger)
+    {
+        if (!resume.Enabled)
+        {
+            return false;
+        }
+        resume.Validate("Backup");
+        if (!TryParseStartedUtc(checkpoint.StartedUtc, out var startedUtc) ||
+            now - startedUtc < TimeSpan.FromDays(resume.StaleOperationRetentionDays))
+        {
+            return false;
+        }
+        ValidateOperationSegment(checkpoint.Api, "API");
+        ValidateOperationSegment(checkpoint.AccountName, "account");
+        ValidateOperationSegment(checkpoint.BackupId, "backup ID");
+        var root = GetOperationRoot(
+            workingDirectory,
+            resume,
+            checkpoint.Api,
+            checkpoint.AccountName,
+            checkpoint.BackupId);
+        if (!Directory.Exists(root))
+        {
+            return true;
+        }
+
+        FileStream lockStream;
+        try
+        {
+            lockStream = new FileStream(
+                Path.Combine(root, ".state", "operation.lock"),
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None);
+        }
+        catch (FileNotFoundException)
+        {
+            logger.Warning(
+                "Expired backup checkpoint has no operation lock and was not deleted. OperationRoot={OperationRoot}",
+                root);
+            return false;
+        }
+        catch (Exception error) when (
+            error is IOException or UnauthorizedAccessException)
+        {
+            logger.Information(
+                "Expired backup checkpoint is still active or locked and was not deleted. OperationRoot={OperationRoot}",
+                root);
+            return false;
+        }
+
+        try
+        {
+            var databasePath = Path.Combine(root, ".state", "checkpoint.sqlite3");
+            using var connection = new SqliteConnection(
+                new SqliteConnectionStringBuilder
+                {
+                    DataSource = databasePath,
+                    Mode = SqliteOpenMode.ReadOnly,
+                    Pooling = false,
+                    DefaultTimeout = 30
+                }.ToString());
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT fingerprint, started_utc, descriptor
+                FROM operation
+                WHERE singleton=1;
+                """;
+            using var reader = command.ExecuteReader();
+            if (!reader.Read())
+            {
+                logger.Warning(
+                    "Expired backup checkpoint has no operation identity and was not deleted. OperationRoot={OperationRoot}",
+                    root);
+                return false;
+            }
+            var fingerprint = reader.GetString(0);
+            var storedStarted = reader.GetString(1);
+            var descriptorJson = reader.GetString(2);
+            BackupOperationDescriptor? descriptor;
+            try
+            {
+                descriptor = JsonSerializer.Deserialize<BackupOperationDescriptor>(
+                    descriptorJson, LtrJson.Options);
+            }
+            catch (JsonException)
+            {
+                descriptor = null;
+            }
+            if (!string.Equals(
+                    fingerprint, checkpoint.Fingerprint, StringComparison.Ordinal) ||
+                !TryParseStartedUtc(storedStarted, out var storedStartedUtc) ||
+                storedStartedUtc != startedUtc ||
+                descriptor is null ||
+                !string.Equals(
+                    descriptor.Fingerprint, checkpoint.Fingerprint, StringComparison.Ordinal) ||
+                descriptor.Api != checkpoint.Api ||
+                descriptor.AccountName != checkpoint.AccountName ||
+                descriptor.BackupId != checkpoint.BackupId)
+            {
+                logger.Warning(
+                    "Expired backup checkpoint identity did not match its Blob operation and was not deleted. OperationRoot={OperationRoot}",
+                    root);
+                return false;
+            }
+        }
+        catch (Exception error) when (
+            error is SqliteException or InvalidDataException or IOException or
+                UnauthorizedAccessException)
+        {
+            logger.Warning(
+                error,
+                "Expired backup checkpoint could not be validated and was not deleted. OperationRoot={OperationRoot}",
+                root);
+            return false;
+        }
+        finally
+        {
+            lockStream.Dispose();
+        }
+
+        try
+        {
+            Directory.Delete(root, recursive: true);
+        }
+        catch (Exception error) when (
+            error is IOException or UnauthorizedAccessException)
+        {
+            logger.Warning(
+                error,
+                "Expired backup checkpoint cleanup failed and will be retried. OperationRoot={OperationRoot}",
+                root);
+            return false;
+        }
+        logger.Information(
+            "Expired backup checkpoint deleted. BackupId={BackupId} " +
+            "StartedUtc={StartedUtc} RetentionDays={RetentionDays} OperationRoot={OperationRoot}",
+            checkpoint.BackupId, checkpoint.StartedUtc,
+            resume.StaleOperationRetentionDays, root);
+        return true;
+    }
+
     public static BackupCheckpointStore Create(
         string workingDirectory,
         CosmosLab.Common.LtrResumeSettings resume,
@@ -95,6 +243,7 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         {
             throw new ArgumentException("A checkpoint store cannot be created when resume is disabled.");
         }
+        resume.Validate("Backup");
         var root = GetOperationRoot(workingDirectory, resume, descriptor);
         CreatePrivateDirectory(root);
         var stateRoot = Path.Combine(root, ".state");
@@ -168,6 +317,7 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
                 normalizedDescriptor, LtrJson.Options);
             var startedUtc = (startedUtcOverride ?? DateTimeOffset.UtcNow).ToString(
                 "O", CultureInfo.InvariantCulture);
+            var resetExpired = false;
             using (var command = connection.CreateCommand())
             {
                 command.CommandText = """
@@ -199,13 +349,37 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
                 }
                 startedUtc = reader.GetString(1);
                 if (startedUtcOverride is not null &&
-                    DateTimeOffset.Parse(
-                        startedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) !=
-                    startedUtcOverride.Value)
+                    TryParseStartedUtc(startedUtc, out var storedStartedUtc) &&
+                    storedStartedUtc != startedUtcOverride.Value)
                 {
-                    throw new InvalidOperationException(
-                        "The local backup checkpoint and Blob operation have different start times.");
+                    if (storedStartedUtc <= startedUtcOverride.Value.AddDays(
+                            -resume.StaleOperationRetentionDays))
+                    {
+                        resetExpired = true;
+                    }
+                    else
+                    {
+                        throw new InvalidOperationException(
+                            "The local backup checkpoint and Blob operation have different start times.");
+                    }
                 }
+            }
+            if (resetExpired)
+            {
+                connection.Close();
+                connection.Dispose();
+                operationLock.Dispose();
+                Directory.Delete(root, recursive: true);
+                logger.Warning(
+                    "Expired local backup checkpoint replaced after the Blob operation was reset. " +
+                    "BackupId={BackupId} RetentionDays={RetentionDays} OperationRoot={OperationRoot}",
+                    descriptor.BackupId, resume.StaleOperationRetentionDays, root);
+                return Create(
+                    workingDirectory,
+                    resume,
+                    descriptor,
+                    logger,
+                    startedUtcOverride);
             }
 
             var store = new BackupCheckpointStore(
@@ -584,12 +758,43 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         string workingDirectory,
         CosmosLab.Common.LtrResumeSettings resume,
         BackupOperationDescriptor descriptor) =>
+        GetOperationRoot(
+            workingDirectory, resume, descriptor.Api, descriptor.AccountName, descriptor.BackupId);
+
+    private static string GetOperationRoot(
+        string workingDirectory,
+        CosmosLab.Common.LtrResumeSettings resume,
+        string api,
+        string accountName,
+        string backupId) =>
         Path.Combine(
             workingDirectory,
             resume.StateDirectory,
-            descriptor.Api,
-            descriptor.AccountName,
-            descriptor.BackupId);
+            api,
+            accountName,
+            backupId);
+
+    private static bool TryParseStartedUtc(
+        string value,
+        out DateTimeOffset startedUtc) =>
+        DateTimeOffset.TryParse(
+            value,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out startedUtc);
+
+    private static void ValidateOperationSegment(string value, string description)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            value is "." or ".." ||
+            Path.IsPathRooted(value) ||
+            value.IndexOfAny(['/', '\\']) >= 0 ||
+            value.Contains(':', StringComparison.Ordinal))
+        {
+            throw new InvalidDataException(
+                $"Backup operation {description} is not safe for cleanup.");
+        }
+    }
 
     private static void CreatePrivateDirectory(string path)
     {

@@ -26,6 +26,7 @@
       "stateDirectory": ".ltr-resume",
       "transferBlockSizeMiB": 32,
       "leaseDurationSeconds": 60,
+      "staleOperationRetentionDays": 7,
       "noSqlPageSize": 500,
       "noSqlMaxPageBytesMiB": 64
     },

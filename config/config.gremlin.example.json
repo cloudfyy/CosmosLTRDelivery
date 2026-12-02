@@ -25,6 +25,7 @@
       "stateDirectory": ".ltr-resume",
       "transferBlockSizeMiB": 32,
       "leaseDurationSeconds": 60,
+      "staleOperationRetentionDays": 7,
       "gremlinPageSize": 500,
       "gremlinMaxPageBytesMiB": 64
     },

@@ -201,6 +201,153 @@ public sealed class BackupResumeTests
     }
 
     [TestMethod]
+    public async Task ExpiredCheckpointIsDeletedOnlyWhenUnlockedAndIdentityMatches()
+    {
+        var root = TestRoot();
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var descriptor = Descriptor();
+        var resume = Resume();
+        var now = DateTimeOffset.Parse("2026-12-20T00:00:00Z");
+        var started = now.AddDays(-8);
+        try
+        {
+            var checkpoint = new RecoverySetOperationCheckpoint(
+                1,
+                descriptor.BackupId,
+                descriptor.Fingerprint,
+                descriptor.AccountName,
+                descriptor.Api,
+                started.ToString("O"));
+            await using (var active = BackupCheckpointStore.Create(
+                root, resume, descriptor, logger, started))
+            {
+                var activeRoot = active.OperationRoot;
+                Assert.IsFalse(BackupCheckpointStore.TryDeleteExpiredIfUnlocked(
+                    root, resume, checkpoint, now, logger));
+                Assert.IsTrue(Directory.Exists(activeRoot));
+            }
+
+            var operationRoot = Path.Combine(
+                root,
+                resume.StateDirectory,
+                descriptor.Api,
+                descriptor.AccountName,
+                descriptor.BackupId);
+            Assert.IsTrue(BackupCheckpointStore.TryDeleteExpiredIfUnlocked(
+                root, resume, checkpoint, now, logger));
+            Assert.IsFalse(Directory.Exists(operationRoot));
+        }
+        finally
+        {
+            Delete(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task FreshOrMismatchedCheckpointIsRetained()
+    {
+        var root = TestRoot();
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var descriptor = Descriptor();
+        var resume = Resume();
+        var now = DateTimeOffset.Parse("2026-12-20T00:00:00Z");
+        try
+        {
+            var started = now.AddDays(-3);
+            await using (var store = BackupCheckpointStore.Create(
+                root, resume, descriptor, logger, started))
+            {
+            }
+            var operationRoot = StoreOperationRoot(root, resume, descriptor);
+            var fresh = new RecoverySetOperationCheckpoint(
+                1,
+                descriptor.BackupId,
+                descriptor.Fingerprint,
+                descriptor.AccountName,
+                descriptor.Api,
+                started.ToString("O"));
+            Assert.IsFalse(BackupCheckpointStore.TryDeleteExpiredIfUnlocked(
+                root, resume, fresh, now, logger));
+            Assert.IsTrue(Directory.Exists(operationRoot));
+
+            var mismatched = fresh with { Fingerprint = new string('b', 64) };
+            Assert.IsFalse(BackupCheckpointStore.TryDeleteExpiredIfUnlocked(
+                root, resume, mismatched, now.AddDays(30), logger));
+            Assert.IsTrue(Directory.Exists(operationRoot));
+        }
+        finally
+        {
+            Delete(root);
+        }
+
+        static string StoreOperationRoot(
+            string root,
+            LtrResumeSettings resume,
+            BackupOperationDescriptor descriptor) =>
+            Path.Combine(
+                root,
+                resume.StateDirectory,
+                descriptor.Api,
+                descriptor.AccountName,
+                descriptor.BackupId);
+    }
+
+    [TestMethod]
+    public async Task ExpiredLocalCheckpointIsResetWhenBlobOperationWasRecreated()
+    {
+        var root = TestRoot();
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var descriptor = Descriptor();
+        var resume = Resume();
+        var oldStarted = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
+        var newStarted = oldStarted.AddDays(8);
+        try
+        {
+            string oldFile;
+            await using (var store = BackupCheckpointStore.Create(
+                root, resume, descriptor, logger, oldStarted))
+            {
+                oldFile = Path.Combine(store.OperationRoot, "old.data");
+                await File.WriteAllTextAsync(oldFile, "old");
+            }
+
+            await using var reset = BackupCheckpointStore.Create(
+                root, resume, descriptor, logger, newStarted);
+
+            Assert.AreEqual(newStarted, reset.StartedUtc);
+            Assert.IsFalse(File.Exists(oldFile));
+        }
+        finally
+        {
+            Delete(root);
+        }
+    }
+
+    [TestMethod]
+    public async Task FreshLocalCheckpointRejectsADifferentBlobStartTime()
+    {
+        var root = TestRoot();
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var descriptor = Descriptor();
+        var started = DateTimeOffset.Parse("2026-12-01T00:00:00Z");
+        try
+        {
+            await using (var store = BackupCheckpointStore.Create(
+                root, Resume(), descriptor, logger, started))
+            {
+            }
+
+            Assert.Throws<InvalidOperationException>(() =>
+                BackupCheckpointStore.Create(
+                    root, Resume(), descriptor, logger, started.AddDays(6)));
+        }
+        finally
+        {
+            Delete(root);
+        }
+    }
+
+    [TestMethod]
     public void BlockPlanIsStableContentBoundedAndWithinAzureLimits()
     {
         var first = ResumableBlobUploader.CreatePlan(
@@ -322,6 +469,7 @@ public sealed class BackupResumeTests
                       "stateDirectory":".resume/backups",
                       "transferBlockSizeMiB":64,
                       "leaseDurationSeconds":45,
+                      "staleOperationRetentionDays":14,
                       "noSqlPageSize":250,
                       "noSqlMaxPageBytesMiB":32,
                       "gremlinPageSize":300,
@@ -359,6 +507,7 @@ public sealed class BackupResumeTests
             Assert.IsTrue(config.Backup!.Resume!.Enabled);
             Assert.AreEqual(64, config.Backup.Resume.TransferBlockSizeMiB);
             Assert.AreEqual(45, config.Backup.Resume.LeaseDurationSeconds);
+            Assert.AreEqual(14, config.Backup.Resume.StaleOperationRetentionDays);
             Assert.AreEqual(250, config.Backup.Resume.NoSqlPageSize);
             Assert.AreEqual(32, config.Backup.Resume.NoSqlMaxPageBytesMiB);
             Assert.AreEqual(300, config.Backup.Resume.GremlinPageSize);
@@ -388,6 +537,10 @@ public sealed class BackupResumeTests
         Assert.Throws<ArgumentException>(() => excessiveBlock.Validate("Backup"));
         var invalidLease = new LtrResumeSettings(LeaseDurationSeconds: 61);
         Assert.Throws<ArgumentException>(() => invalidLease.Validate("Backup"));
+        var immediateExpiry = new LtrResumeSettings(StaleOperationRetentionDays: 0);
+        Assert.Throws<ArgumentException>(() => immediateExpiry.Validate("Backup"));
+        var excessiveExpiry = new LtrResumeSettings(StaleOperationRetentionDays: 366);
+        Assert.Throws<ArgumentException>(() => excessiveExpiry.Validate("Backup"));
         var invalidPageSize = new LtrResumeSettings(NoSqlPageSize: 1_001);
         Assert.Throws<ArgumentException>(() => invalidPageSize.Validate("Backup"));
         var invalidPageBytes = new LtrResumeSettings(NoSqlMaxPageBytesMiB: 1_025);
@@ -407,6 +560,7 @@ public sealed class BackupResumeTests
         Assert.AreEqual(500, defaults.GremlinPageSize);
         Assert.AreEqual(64, defaults.GremlinMaxPageBytesMiB);
         Assert.AreEqual(4, defaults.WriteConcurrency);
+        Assert.AreEqual(7, defaults.StaleOperationRetentionDays);
         Assert.AreEqual(
             NoSqlChangeFeedMode.LatestVersion,
             new LtrBackupSettings().NoSqlChangeFeedMode);

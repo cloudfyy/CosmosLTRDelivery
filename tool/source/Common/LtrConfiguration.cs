@@ -31,6 +31,7 @@ public sealed record LtrResumeSettings(
     string StateDirectory = ".ltr-resume",
     int TransferBlockSizeMiB = 32,
     int LeaseDurationSeconds = 60,
+    int StaleOperationRetentionDays = 7,
     int NoSqlPageSize = 500,
     int NoSqlMaxPageBytesMiB = 64,
     int GremlinPageSize = 500,
@@ -57,6 +58,11 @@ public sealed record LtrResumeSettings(
         {
             throw new ArgumentException(
                 $"{scope} resume leaseDurationSeconds must be from 15 to 60.");
+        }
+        if (StaleOperationRetentionDays is < 1 or > 365)
+        {
+            throw new ArgumentException(
+                $"{scope} resume staleOperationRetentionDays must be from 1 to 365.");
         }
         if (NoSqlPageSize is < 1 or > 1_000)
         {

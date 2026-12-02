@@ -379,6 +379,7 @@ NoSQL minimum:
       "stateDirectory": ".ltr-resume",
       "transferBlockSizeMiB": 32,
       "leaseDurationSeconds": 60,
+      "staleOperationRetentionDays": 7,
       "noSqlPageSize": 500,
       "noSqlMaxPageBytesMiB": 64
     },
@@ -419,6 +420,7 @@ empty or whitespace-only values are rejected.
 | `stateDirectory` | `.ltr-resume` | Safe path relative to `WorkingDirectory`; the effective operation root also includes API/account/backup ID. |
 | `transferBlockSizeMiB` | `32` | Block Blob transfer block size. Valid range: 1-256 MiB. Smaller blocks resume more granularly but add request overhead. |
 | `leaseDurationSeconds` | `60` | Azure Blob operation-lease duration. It must be 15-60 seconds and is renewed automatically while the worker owns the operation. |
+| `staleOperationRetentionDays` | `7` | Retention for abandoned resumable operation markers, committed/uncommitted staging blobs, and matching local checkpoints. Valid range: 1-365 days. |
 | `noSqlPageSize` | `500` | Cosmos DB NoSQL `MaxItemCount` for Feed Range exports and Change Feed `PageSizeHint`. Valid range: 1-1000. |
 | `noSqlMaxPageBytesMiB` | `64` | Target maximum UTF-8 JSON bytes per uncompressed NoSQL checkpoint chunk, valid from 1-1024 MiB. A single document is never split; if it alone exceeds the target, LTRTool writes that record as one oversized chunk and logs a warning. |
 | `gremlinPageSize` | `500` | Number of vertices or edges requested by each `range(skip, skip + pageSize)` traversal. Valid range: 1-1000. |
@@ -476,6 +478,22 @@ The operation fingerprint is checked before reuse. Changing the target or
 resource selection requires a new backup ID. Completed backups delete the
 local operation root and release/delete the Blob operation marker; completed
 Recovery Set blobs remain immutable.
+
+At startup, LTRTool scans the account's `.leases/cosmos-ltr/.../operation.json`
+markers. Operations older than `staleOperationRetentionDays` are eligible for
+cleanup, but cleanup is allowed only after acquiring the operation Blob lease.
+An active lease is skipped. With the lease held, LTRTool acquires the local
+`operation.lock`, verifies the SQLite operation fingerprint and start time,
+then deletes the local checkpoint and the fixed `.staging` prefix, including
+committed and uncommitted Block Blob state. A locked or corrupt local checkpoint
+is retained and logged; the remote marker is also retained for a later retry.
+
+If another worker cleaned the Blob marker/staging first, the old local
+checkpoint can remain on its original worker. When that worker next acquires a
+fresh operation for the same fingerprint, LTRTool recognizes the expired local
+start time and replaces the checkpoint before source export continues. A
+completed Recovery Set also triggers an idempotent cleanup of residual staging
+and operation-marker data.
 
 To resume, rerun the same export/start command after fixing the failure. Keep
 the same `BackupId`; the default month-derived ID is suitable within the same
