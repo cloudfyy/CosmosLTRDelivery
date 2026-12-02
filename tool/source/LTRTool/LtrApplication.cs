@@ -265,7 +265,7 @@ public sealed class LtrApplication : IAsyncDisposable
             options.ResolveWorkingDirectory(configuration),
             configuration.Backup?.Resume ?? new CosmosLab.Common.LtrResumeSettings(),
             configuration.Backup?.NoSqlChangeFeedMode ??
-                NoSqlChangeFeedMode.LatestVersion);
+                NoSqlChangeFeedMode.AllVersionsAndDeletes);
     }
 
     private void ValidateCompletedChangeFeedMode(

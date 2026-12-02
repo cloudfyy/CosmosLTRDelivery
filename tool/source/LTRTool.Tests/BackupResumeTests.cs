@@ -444,16 +444,24 @@ public sealed class BackupResumeTests
     }
 
     [TestMethod]
-    public void UnifiedConfigurationContainsBackupAndRestoreResumeSettings()
+    [DataRow(null, NoSqlChangeFeedMode.AllVersionsAndDeletes)]
+    [DataRow("AllVersionsAndDeletes", NoSqlChangeFeedMode.AllVersionsAndDeletes)]
+    [DataRow("LatestVersion", NoSqlChangeFeedMode.LatestVersion)]
+    public void UnifiedConfigurationContainsBackupAndRestoreResumeSettings(
+        string? changeFeedMode,
+        NoSqlChangeFeedMode expectedChangeFeedMode)
     {
         var root = TestRoot();
         try
         {
             var path = Path.Combine(root, "config.json");
             Directory.CreateDirectory(root);
+            var changeFeedModeSetting = changeFeedMode is null
+                ? string.Empty
+                : $"\"noSqlChangeFeedMode\":\"{changeFeedMode}\",";
             File.WriteAllText(
                 path,
-                """
+                $$"""
                 {
                   "cloudName":"AzureChinaCloud",
                   "storage":{
@@ -473,7 +481,7 @@ public sealed class BackupResumeTests
                   "backup":{
                     "managedIdentityClientId":"00000000-0000-0000-0000-000000000001",
                     "workingDirectory":"/mnt/cosmos-ltr",
-                    "noSqlChangeFeedMode":"AllVersionsAndDeletes",
+                    {{changeFeedModeSetting}}
                     "resume":{
                       "enabled":true,
                       "stateDirectory":".resume/backups",
@@ -530,7 +538,7 @@ public sealed class BackupResumeTests
             Assert.AreEqual(300, config.Backup.Resume.GremlinPageSize);
             Assert.AreEqual(48, config.Backup.Resume.GremlinMaxPageBytesMiB);
             Assert.AreEqual(
-                NoSqlChangeFeedMode.AllVersionsAndDeletes,
+                expectedChangeFeedMode,
                 config.Backup.NoSqlChangeFeedMode);
             var restore = RestoreConfiguration.Load(path);
             Assert.AreEqual(RestoreWriteMode.CreateOnly, restore.WriteMode);
@@ -579,7 +587,7 @@ public sealed class BackupResumeTests
         Assert.AreEqual(4, defaults.WriteConcurrency);
         Assert.AreEqual(7, defaults.StaleOperationRetentionDays);
         Assert.AreEqual(
-            NoSqlChangeFeedMode.LatestVersion,
+            NoSqlChangeFeedMode.AllVersionsAndDeletes,
             new LtrBackupSettings().NoSqlChangeFeedMode);
     }
 

@@ -24,9 +24,10 @@ The package supports:
 - 13-month completed-set retention by default.
 - Optional read-access geo-redundant (`RA-GRS`/`RA-GZRS`) Region B validation.
 
-NoSQL Change Feed is used to seal a full export. `LatestVersion` remains the
-default; `AllVersionsAndDeletes` can capture create, replace, and delete events
-after the account's Continuous Backup and AVD capability are enabled.
+NoSQL Change Feed is used to seal a full export. `AllVersionsAndDeletes` is
+the default and captures create, replace, and delete events. It requires the
+account's Continuous Backup and AVD capability to be enabled; use
+`LatestVersion` explicitly for accounts without those capabilities.
 
 ## 2. Package contents
 
@@ -387,7 +388,7 @@ NoSQL minimum:
     "managedIdentityClientId": "00000000-0000-0000-0000-000000000000",
     "retentionMonths": 13,
     "workingDirectory": "/mnt/cosmos-ltr",
-    "noSqlChangeFeedMode": "LatestVersion",
+    "noSqlChangeFeedMode": "AllVersionsAndDeletes",
     "resume": {
       "enabled": true,
       "stateDirectory": ".ltr-resume",
@@ -441,7 +442,11 @@ empty or whitespace-only values are rejected.
 | `gremlinMaxPageBytesMiB` | `64` | Target maximum UTF-8 bytes after normalization per Gremlin GZIP checkpoint chunk, valid from 1-1024 MiB. A single normalized record is never split. |
 
 For NoSQL exports, `backup.noSqlChangeFeedMode` selects
-`LatestVersion` (the default) or `AllVersionsAndDeletes`. Changing it for an
+`AllVersionsAndDeletes` (the default) or `LatestVersion`. The default requires
+Continuous Backup and the account-level AVD feature to be enabled, plus a
+positive `--change-feed-catch-up-seconds` value. Configurations that omit this
+setting also use the default; explicitly set `LatestVersion` to continue an
+existing backup created in that mode. Changing modes for an
 existing resumable operation changes the operation fingerprint and requires a
 new `BackupId`; changing it for an already completed monthly set is rejected
 instead of silently returning data from the old mode.
@@ -849,9 +854,11 @@ ARM metadata reads:
 
 ### 14.1 NoSQL deletes and Change Feed mode
 
-LTRTool supports both NoSQL Change Feed modes. The backward-compatible default
-is `LatestVersion`, which records create/update changes but omits deletes and
-may collapse intermediate versions. To capture deletes, set:
+LTRTool supports both NoSQL Change Feed modes. The default is
+`AllVersionsAndDeletes`, which captures create, replace, and delete events.
+`LatestVersion` must be selected explicitly; it records create/update changes
+but omits deletes and may collapse intermediate versions. The default
+configuration is:
 
 ```json
 {
@@ -861,7 +868,7 @@ may collapse intermediate versions. To capture deletes, set:
 }
 ```
 
-Before selecting that mode:
+Before using `AllVersionsAndDeletes`:
 
 1. Select an Azure Cosmos DB for NoSQL account. This mode isn't available for
    Gremlin, MongoDB, Cassandra, Table, or PostgreSQL accounts.
@@ -887,7 +894,7 @@ Before selecting that mode:
    `properties.enableAllVersionsAndDeletesChangeFeed=true`; use the current
    Azure China ARM endpoint and a supported preview API version.
 5. Verify the account is in Continuous mode and the feature shows enabled before
-   changing LTRTool to `AllVersionsAndDeletes`.
+   running LTRTool with `AllVersionsAndDeletes`.
 
 AVD retains changes only inside the selected continuous-backup window and
 cannot start from the beginning or an arbitrary past timestamp. It must start

@@ -167,7 +167,7 @@ public sealed record LtrBackupSettings(
     string? GremlinContainer = null,
     string? WorkingDirectory = null,
     LtrResumeSettings? Resume = null,
-    NoSqlChangeFeedMode NoSqlChangeFeedMode = NoSqlChangeFeedMode.LatestVersion);
+    NoSqlChangeFeedMode NoSqlChangeFeedMode = NoSqlChangeFeedMode.AllVersionsAndDeletes);
 
 public sealed record LtrRestoreSettings(
     RestoreSourceSettings Source,

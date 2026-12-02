@@ -30,7 +30,7 @@
     "managedIdentityClientId": "USER_ASSIGNED_IDENTITY_CLIENT_ID",
     "retentionMonths": 13,
     "workingDirectory": "/mnt/cosmos-ltr",
-    "noSqlChangeFeedMode": "LatestVersion",
+    "noSqlChangeFeedMode": "AllVersionsAndDeletes",
     "resume": {
       "enabled": true,
       "stateDirectory": ".ltr-resume",
