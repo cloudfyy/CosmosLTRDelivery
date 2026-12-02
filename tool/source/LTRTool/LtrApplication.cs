@@ -26,12 +26,23 @@ public sealed class LtrApplication : IAsyncDisposable
         var credential = runtime.Credential;
         var workingDirectory = runtime.WorkingDirectory;
         var resume = runtime.Resume;
+        if (runtime.NoSqlChangeFeedMode ==
+                CosmosLab.Common.NoSqlChangeFeedMode.AllVersionsAndDeletes &&
+            options.ChangeFeedCatchUpSeconds == 0 &&
+            resolution.Targets.Any(target => target.Api == LtrApi.NoSql))
+        {
+            throw new ArgumentException(
+                "AllVersionsAndDeletes requires a positive " +
+                "--change-feed-catch-up-seconds value.");
+        }
         var throttle = new RequestChargeThrottle(options.MaxRuPerSecond);
         var metadata = new CosmosMetadataService(
             new ArmThroughputMetadataService(cloud, credential, logger),
             logger);
-        var noSqlExporter = new NoSqlExportService(throttle, metadata, logger);
-        var gremlinExporter = new GremlinExportService(metadata, throttle, logger);
+        var noSqlExporter = new NoSqlExportService(
+            throttle, metadata, resume, runtime.NoSqlChangeFeedMode, logger);
+        var gremlinExporter = new GremlinExportService(
+            metadata, throttle, resume, logger);
         var finalizer = new RecoverySetFinalizer(logger);
         var results = new List<LtrExportResult>();
 
@@ -54,7 +65,7 @@ public sealed class LtrApplication : IAsyncDisposable
                 backupId,
                 startedForTarget,
                 options.BackupMonth);
-            var existing = await existingStorage.ReadCompletedResultAsync(
+            var existing = await existingStorage.ReadCompletedSetAsync(
                 existingLocation,
                 target,
                 options.RequireReplica,
@@ -62,9 +73,11 @@ public sealed class LtrApplication : IAsyncDisposable
                 cancellationToken);
             if (existing is not null)
             {
-                results.Add(existing);
+                ValidateCompletedChangeFeedMode(target, existing.Manifest, runtime);
+                results.Add(existing.Result);
                 var completedDescriptor = CreateOperationDescriptor(
-                    existingLocation, target, options.CloudName);
+                    existingLocation, target, options.CloudName, resume,
+                    runtime.NoSqlChangeFeedMode);
                 await existingStorage.TryDeleteCompletedOperationMarkerAsync(
                     existingLocation, completedDescriptor, cancellationToken);
                 BackupCheckpointStore.TryDeleteIfUnlocked(
@@ -75,7 +88,8 @@ public sealed class LtrApplication : IAsyncDisposable
                 continue;
             }
             var descriptor = CreateOperationDescriptor(
-                existingLocation, target, options.CloudName);
+                existingLocation, target, options.CloudName, resume,
+                runtime.NoSqlChangeFeedMode);
             var operationLocation = resume.Enabled
                 ? existingLocation
                 : existingLocation with
@@ -237,14 +251,47 @@ public sealed class LtrApplication : IAsyncDisposable
             resolution,
             credential,
             options.ResolveWorkingDirectory(configuration),
-            configuration.Backup?.Resume ?? new CosmosLab.Common.LtrResumeSettings());
+            configuration.Backup?.Resume ?? new CosmosLab.Common.LtrResumeSettings(),
+            configuration.Backup?.NoSqlChangeFeedMode ??
+                NoSqlChangeFeedMode.LatestVersion);
+    }
+
+    private void ValidateCompletedChangeFeedMode(
+        LtrTarget target,
+        RecoveryManifest manifest,
+        LtrRuntimeContext runtime)
+    {
+        if (target.Api != LtrApi.NoSql || options.ChangeFeedCatchUpSeconds == 0)
+        {
+            return;
+        }
+        var expected = runtime.NoSqlChangeFeedMode.ToString();
+        if (manifest.Containers.Any(container =>
+                container.ChangeFeedMode != expected ||
+                !container.ChangeFeedSealed))
+        {
+            throw new InvalidOperationException(
+                $"The completed recovery set uses a different or unsealed NoSQL Change Feed mode. " +
+                $"Expected={expected}. BackupId={manifest.BackupId}. " +
+                "Use a new backup ID or an explicit recovery month for the new mode.");
+        }
     }
 
     private static BackupOperationDescriptor CreateOperationDescriptor(
         RecoverySetLocation location,
         LtrTarget target,
-        string cloudName) =>
-        new(
+        string cloudName,
+        CosmosLab.Common.LtrResumeSettings resume,
+        NoSqlChangeFeedMode noSqlChangeFeedMode)
+    {
+        var sourceCheckpointProfile = target.Api == LtrApi.NoSql
+            ? noSqlChangeFeedMode == NoSqlChangeFeedMode.LatestVersion
+                ? $"NoSql|pageSize={resume.NoSqlPageSize}|maxPageBytes={resume.NoSqlMaxPageBytes}"
+                : $"NoSql|changeFeedMode=AllVersionsAndDeletes|" +
+                  $"pageSize={resume.NoSqlPageSize}|maxPageBytes={resume.NoSqlMaxPageBytes}"
+            : $"Gremlin|schema=2|pageSize={resume.GremlinPageSize}|" +
+              $"maxPageBytes={resume.GremlinMaxPageBytes}";
+        return new BackupOperationDescriptor(
             RecoverySetSchema.CurrentVersion,
             location.BackupId,
             location.Month,
@@ -256,7 +303,9 @@ public sealed class LtrApplication : IAsyncDisposable
             target.Resources,
             target.PrimaryBlobEndpoint,
             target.BlobContainerName,
-            cloudName);
+            cloudName,
+            sourceCheckpointProfile);
+    }
 
     public ValueTask DisposeAsync()
     {
@@ -276,4 +325,5 @@ public sealed record LtrRuntimeContext(
     TargetResolution Resolution,
     TokenCredential Credential,
     string WorkingDirectory,
-    CosmosLab.Common.LtrResumeSettings Resume);
+    CosmosLab.Common.LtrResumeSettings Resume,
+    NoSqlChangeFeedMode NoSqlChangeFeedMode);

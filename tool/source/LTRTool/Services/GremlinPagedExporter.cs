@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using CosmosLab.Common;
 using Gremlin.Net.Driver;
 using Serilog;
 
@@ -13,11 +14,24 @@ public sealed record GremlinPageExport(
     double RequestCharge,
     IReadOnlyDictionary<string, long> LabelCounts);
 
-public sealed class GremlinPagedExporter(
-    GremlinQueryExecutor queries,
-    ILogger logger)
+public sealed class GremlinPagedExporter
 {
-    public const int DefaultPageSize = 500;
+    private readonly GremlinQueryExecutor queries;
+    private readonly ILogger logger;
+    private readonly int configuredPageSize;
+    private readonly long configuredMaxPageBytes;
+
+    public GremlinPagedExporter(
+        GremlinQueryExecutor queries,
+        ILogger logger,
+        LtrResumeSettings? resume = null)
+    {
+        this.queries = queries;
+        this.logger = logger;
+        var settings = resume ?? new LtrResumeSettings();
+        configuredPageSize = settings.GremlinPageSize;
+        configuredMaxPageBytes = settings.GremlinMaxPageBytes;
+    }
 
     public Task<GremlinPageExport> ExportVerticesAsync(
         GremlinClient client,
@@ -55,17 +69,25 @@ public sealed class GremlinPagedExporter(
         string workRoot,
         Func<int, int, Task<GremlinQueryPage>> readPageAsync,
         Func<JsonElement, string> normalize,
-        int pageSize = DefaultPageSize,
+        int? pageSize = null,
         BackupCheckpointStore? checkpoints = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        long? maxUncompressedBytes = null)
     {
         if (kind is not ("vertices" or "edges"))
         {
             throw new ArgumentException("Gremlin export kind must be vertices or edges.");
         }
-        if (pageSize is < 1 or > 1_000)
+        var effectivePageSize = pageSize ?? configuredPageSize;
+        var effectiveMaxPageBytes =
+            maxUncompressedBytes ?? configuredMaxPageBytes;
+        if (effectivePageSize is < 1 or > 1_000)
         {
             throw new ArgumentOutOfRangeException(nameof(pageSize));
+        }
+        if (effectiveMaxPageBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxUncompressedBytes));
         }
         var relativePrefix = $"data/{database}/{graph}/{kind}/";
         var checkpointScope = $"gremlin:{database}:{graph}:{kind}";
@@ -77,10 +99,12 @@ public sealed class GremlinPagedExporter(
             : await checkpoints.GetCheckpointAsync<GremlinExportCheckpoint>(
                 checkpointScope, cancellationToken: cancellationToken);
         if (state is not null &&
-            (state.SchemaVersion != 1 ||
-             state.PageSize != pageSize ||
+            (state.SchemaVersion != 2 ||
+             state.PageSize != effectivePageSize ||
+             state.MaxUncompressedBytes != effectiveMaxPageBytes ||
+             state.NextPart != files.Count ||
              state.NextSkip != state.ItemCount ||
-             files.Count != checked((state.ItemCount + pageSize - 1) / pageSize)))
+             state.NextPart < 0))
         {
             await checkpoints!.ResetAsync(checkpointScope, relativePrefix, cancellationToken);
             state = null;
@@ -93,10 +117,10 @@ public sealed class GremlinPagedExporter(
         double requestCharge = state?.RequestCharge ?? 0;
         var skip = state?.NextSkip ?? 0;
         var complete = state?.Complete ?? false;
-        for (; !complete; skip = checked(skip + pageSize))
+        for (; !complete; skip = checked(skip + effectivePageSize))
         {
-            var page = await readPageAsync(skip, pageSize);
-            if (page.Rows.Length > pageSize || !double.IsFinite(page.RequestCharge) ||
+            var page = await readPageAsync(skip, effectivePageSize);
+            if (page.Rows.Length > effectivePageSize || !double.IsFinite(page.RequestCharge) ||
                 page.RequestCharge < 0)
             {
                 throw new InvalidDataException("The Gremlin page response is invalid.");
@@ -105,7 +129,15 @@ public sealed class GremlinPagedExporter(
             if (page.Rows.Length == 0)
             {
                 state = new GremlinExportCheckpoint(
-                    1, pageSize, skip, itemCount, requestCharge, labelCounts, true);
+                    2,
+                    effectivePageSize,
+                    effectiveMaxPageBytes,
+                    files.Count,
+                    skip,
+                    itemCount,
+                    requestCharge,
+                    labelCounts,
+                    true);
                 if (checkpoints is not null)
                 {
                     await checkpoints.SetCheckpointAsync(
@@ -114,10 +146,6 @@ public sealed class GremlinPagedExporter(
                 complete = true;
                 break;
             }
-            var part = files.Count + 1;
-            var relativePath = $"{relativePrefix}part-{part:D5}.json.gz";
-            var localPath = Path.Combine(
-                workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
             var normalizedLines = new List<string>(page.Rows.Length);
             foreach (var row in page.Rows)
             {
@@ -133,20 +161,28 @@ public sealed class GremlinPagedExporter(
                 catch (InvalidDataException error)
                 {
                     throw new InvalidDataException(
-                        $"{error.Message} Kind={kind}, page={part}, " +
+                        $"{error.Message} Kind={kind}, skip={skip}, " +
                         $"item={itemCount + 1}.", error);
                 }
             }
-            await GzipJsonLines.WriteAtomicallyAsync(
-                localPath, normalizedLines, cancellationToken);
-            var recordFile = await FileIntegrity.CreateRecordAsync(
-                relativePath, workRoot, page.Rows.LongLength,
-                page.RequestCharge, cancellationToken);
-            files.Add(recordFile);
-            complete = page.Rows.Length < pageSize;
+            var pageFiles = await WriteCheckpointChunksAsync(
+                workRoot,
+                relativePrefix,
+                files.Count,
+                normalizedLines,
+                page.RequestCharge,
+                database,
+                graph,
+                kind,
+                effectiveMaxPageBytes,
+                cancellationToken);
+            files.AddRange(pageFiles);
+            complete = page.Rows.Length < effectivePageSize;
             state = new GremlinExportCheckpoint(
-                1,
-                pageSize,
+                2,
+                effectivePageSize,
+                effectiveMaxPageBytes,
+                files.Count,
                 checked(skip + page.Rows.Length),
                 itemCount,
                 requestCharge,
@@ -154,14 +190,15 @@ public sealed class GremlinPagedExporter(
                 complete);
             if (checkpoints is not null)
             {
-                await checkpoints.RecordFileAndCheckpointAsync(
-                    recordFile, checkpointScope, state, cancellationToken: cancellationToken);
+                await checkpoints.RecordFilesAndCheckpointAsync(
+                    pageFiles, checkpointScope, state, cancellationToken: cancellationToken);
             }
             logger.Information(
                 "Gremlin export page completed. Database={Database} Graph={Graph} Kind={Kind} " +
-                "Part={Part} Skip={Skip} Rows={Rows} Bytes={Bytes} RequestCharge={RequestCharge}",
-                database, graph, kind, part, skip, page.Rows.Length,
-                recordFile.ByteCount, page.RequestCharge);
+                "Skip={Skip} Rows={Rows} CheckpointChunks={CheckpointChunks} " +
+                "TotalParts={Parts} RequestCharge={RequestCharge}",
+                database, graph, kind, skip, page.Rows.Length,
+                pageFiles.Length, files.Count, page.RequestCharge);
             if (complete)
             {
                 break;
@@ -192,7 +229,47 @@ public sealed class GremlinPagedExporter(
             async (skip, count) => await queries.SubmitJsonAsync(
                 client, query(skip, count), cancellationToken),
             normalize,
-            DefaultPageSize,
-            checkpoints,
-            cancellationToken);
+            checkpoints: checkpoints,
+            cancellationToken: cancellationToken);
+
+    private async Task<LocalRecoveryFile[]> WriteCheckpointChunksAsync(
+        string workRoot,
+        string relativePrefix,
+        int nextPart,
+        IReadOnlyList<string> lines,
+        double requestCharge,
+        string database,
+        string graph,
+        string kind,
+        long maxUncompressedBytes,
+        CancellationToken cancellationToken)
+    {
+        var chunks = JsonLinePageChunker.Chunk(lines, maxUncompressedBytes);
+        var files = new List<LocalRecoveryFile>(chunks.Length);
+        for (var index = 0; index < chunks.Length; index++)
+        {
+            var chunk = chunks[index];
+            if (chunk.UncompressedBytes > maxUncompressedBytes)
+            {
+                logger.Warning(
+                    "A single normalized Gremlin record exceeds the configured page-byte target. " +
+                    "It will remain unsplit. Database={Database} Graph={Graph} Kind={Kind} " +
+                    "UncompressedBytes={UncompressedBytes} ConfiguredMaximum={ConfiguredMaximum}",
+                    database, graph, kind, chunk.UncompressedBytes, maxUncompressedBytes);
+            }
+            var relativePath =
+                $"{relativePrefix}part-{nextPart + index + 1:D5}.json.gz";
+            var localPath = Path.Combine(
+                workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
+            await GzipJsonLines.WriteAtomicallyAsync(
+                localPath, chunk.Lines, cancellationToken);
+            files.Add(await FileIntegrity.CreateRecordAsync(
+                relativePath,
+                workRoot,
+                chunk.Lines.LongLength,
+                index == 0 ? requestCharge : 0,
+                cancellationToken));
+        }
+        return [.. files];
+    }
 }

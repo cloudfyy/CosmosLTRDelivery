@@ -17,17 +17,30 @@ public sealed class BlobRecoverySetSource : IRecoverySetSource
 {
     private readonly BlobContainerClient container;
     private readonly string prefix;
+    private readonly int downloadBufferSize;
 
-    public BlobRecoverySetSource(RestoreSourceSettings source, TokenCredential credential)
+    public BlobRecoverySetSource(
+        RestoreSourceSettings source,
+        TokenCredential credential,
+        LtrResumeSettings? resume = null)
     {
+        var effectiveResume = resume ?? new LtrResumeSettings();
+        effectiveResume.Validate("Restore");
         container = new BlobServiceClient(new Uri(source.BlobEndpoint), credential)
             .GetBlobContainerClient(source.Container);
         prefix = RecoverySetStorage.GetRecoverySetPrefix(source.Account, source.Month);
+        downloadBufferSize = effectiveResume.TransferBlockSizeBytes;
     }
 
-    public Task<Stream> OpenReadAsync(string relativePath, CancellationToken cancellationToken) =>
-        container.GetBlobClient($"{prefix}/{relativePath}")
-            .OpenReadAsync(new BlobOpenReadOptions(allowModifications: false), cancellationToken);
+    public Task<Stream> OpenReadAsync(
+        string relativePath,
+        CancellationToken cancellationToken) =>
+        container.GetBlobClient($"{prefix}/{relativePath}").OpenReadAsync(
+            new BlobOpenReadOptions(allowModifications: false)
+            {
+                BufferSize = downloadBufferSize
+            },
+            cancellationToken);
 }
 
 public sealed class RecoverySetReader
@@ -165,6 +178,64 @@ public sealed class RecoverySetReader
                 count != container.ItemCount)
             {
                 throw new InvalidDataException("The recovery set contains inconsistent API or item-count metadata.");
+            }
+            if (container.Api == "NoSql")
+            {
+                var validChangeFeedMode = container.ChangeFeedMode is
+                    "NotRequested" or "LatestVersion" or "AllVersionsAndDeletes";
+                var modeMatchesSeal = container.ChangeFeedMode == "NotRequested"
+                    ? !container.ChangeFeedSealed
+                    : container.ChangeFeedSealed;
+                if (!validChangeFeedMode || !modeMatchesSeal)
+                {
+                    throw new InvalidDataException(
+                        "The recovery set contains invalid NoSQL Change Feed mode or sealing metadata.");
+                }
+                if (container.ChangeFeedSealed &&
+                    !manifest.ChangeFeedPositions.Any(position =>
+                        position.Database == container.Database &&
+                        position.Container == container.Container))
+                {
+                    throw new InvalidDataException(
+                        "A sealed NoSQL recovery container is missing Change Feed positions.");
+                }
+            }
+            else if (container.ChangeFeedMode is not
+                         ("NotRequested" or "NotSupportedForGremlin") ||
+                container.ChangeFeedSealed)
+            {
+                throw new InvalidDataException(
+                    "The recovery set contains invalid Gremlin Change Feed metadata.");
+            }
+        }
+        var hasGremlinChangeFeed = manifest.SourceApi == "Gremlin" &&
+            manifest.ChangeFeedPositions.Length != 0;
+        if (hasGremlinChangeFeed)
+        {
+            throw new InvalidDataException(
+                "Gremlin recovery sets must not contain Change Feed positions.");
+        }
+        if (manifest.ChangeFeedPositions.Select(position =>
+                (position.Database, position.Container, position.FeedRange))
+            .Distinct().Count() != manifest.ChangeFeedPositions.Length)
+        {
+            throw new InvalidDataException(
+                "The recovery set contains duplicate Change Feed positions.");
+        }
+        foreach (var position in manifest.ChangeFeedPositions)
+        {
+            var owner = manifest.Containers.SingleOrDefault(container =>
+                container.Database == position.Database &&
+                container.Container == position.Container);
+            if (owner is null || !owner.ChangeFeedSealed ||
+                string.IsNullOrWhiteSpace(position.FeedRange) ||
+                string.IsNullOrWhiteSpace(position.StartContinuationToken) ||
+                string.IsNullOrWhiteSpace(position.EndContinuationToken) ||
+                position.ChangeCount < 0 || !double.IsFinite(position.RequestCharge) ||
+                position.RequestCharge < 0)
+            {
+                throw new InvalidDataException(
+                    "The recovery set contains an invalid Change Feed position.");
             }
         }
         if (manifest.Files.Any(file => file.Path != "checksums.json" &&

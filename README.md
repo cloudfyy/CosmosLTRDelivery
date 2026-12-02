@@ -14,8 +14,8 @@ The package supports:
 - Azure Cosmos DB for Gremlin.
 - A monthly full export to an existing Blob container.
 - GZIP JSON Lines data files.
-- Schema-v2 Gremlin exports with explicit endpoint partition keys and 500-row
-  compressed parts for vertices and edges.
+- Schema-v2 Gremlin exports with explicit endpoint partition keys and bounded,
+  configurable compressed parts for vertices and edges.
 - Account, database, container, and graph metadata.
 - SHA-256 checksums, item counts, sampled query validation, and a manifest.
 - A `STAGING` to `COMPLETED` publication sequence.
@@ -24,8 +24,9 @@ The package supports:
 - 13-month completed-set retention by default.
 - Optional read-access geo-redundant (`RA-GRS`/`RA-GZRS`) Region B validation.
 
-NoSQL Change Feed is used only to seal a full export. The current sealing mode is
-Latest Version and does not capture delete events.
+NoSQL Change Feed is used to seal a full export. `LatestVersion` remains the
+default; `AllVersionsAndDeletes` can capture create, replace, and delete events
+after the account's Continuous Backup and AVD capability are enabled.
 
 ## 2. Package contents
 
@@ -372,11 +373,14 @@ NoSQL minimum:
     "managedIdentityClientId": "00000000-0000-0000-0000-000000000000",
     "retentionMonths": 13,
     "workingDirectory": "/mnt/cosmos-ltr",
+    "noSqlChangeFeedMode": "LatestVersion",
     "resume": {
       "enabled": true,
       "stateDirectory": ".ltr-resume",
       "transferBlockSizeMiB": 32,
-      "leaseDurationSeconds": 60
+      "leaseDurationSeconds": 60,
+      "noSqlPageSize": 500,
+      "noSqlMaxPageBytesMiB": 64
     },
     "noSqlContainer": "ltr-backups"
   }
@@ -405,6 +409,8 @@ Working-directory precedence, highest first:
 Omitting the setting or setting it to `null` retains the fallback behavior;
 empty or whitespace-only values are rejected.
 
+### 7.1 Backup continuation and independent size controls
+
 `backup.resume` controls backup-side continuation:
 
 | Setting | Default | Meaning |
@@ -413,6 +419,35 @@ empty or whitespace-only values are rejected.
 | `stateDirectory` | `.ltr-resume` | Safe path relative to `WorkingDirectory`; the effective operation root also includes API/account/backup ID. |
 | `transferBlockSizeMiB` | `32` | Block Blob transfer block size. Valid range: 1-256 MiB. Smaller blocks resume more granularly but add request overhead. |
 | `leaseDurationSeconds` | `60` | Azure Blob operation-lease duration. It must be 15-60 seconds and is renewed automatically while the worker owns the operation. |
+| `noSqlPageSize` | `500` | Cosmos DB NoSQL `MaxItemCount` for Feed Range exports and Change Feed `PageSizeHint`. Valid range: 1-1000. |
+| `noSqlMaxPageBytesMiB` | `64` | Target maximum UTF-8 JSON bytes per uncompressed NoSQL checkpoint chunk, valid from 1-1024 MiB. A single document is never split; if it alone exceeds the target, LTRTool writes that record as one oversized chunk and logs a warning. |
+| `gremlinPageSize` | `500` | Number of vertices or edges requested by each `range(skip, skip + pageSize)` traversal. Valid range: 1-1000. |
+| `gremlinMaxPageBytesMiB` | `64` | Target maximum UTF-8 bytes after normalization per Gremlin GZIP checkpoint chunk, valid from 1-1024 MiB. A single normalized record is never split. |
+
+For NoSQL exports, `backup.noSqlChangeFeedMode` selects
+`LatestVersion` (the default) or `AllVersionsAndDeletes`. Changing it for an
+existing resumable operation changes the operation fingerprint and requires a
+new `BackupId`; changing it for an already completed monthly set is rejected
+instead of silently returning data from the old mode.
+
+The related byte and count limits operate at different layers:
+
+| Layer | Control | Meaning |
+| --- | --- | --- |
+| NoSQL item | Azure Cosmos DB service limit | One JSON item is limited to 2 MiB. `noSqlPageSize` does not increase or replace this service limit, and LTRTool never splits one item across checkpoint files. |
+| Source query page | `noSqlPageSize` / `gremlinPageSize` | Number of items or graph records requested from Cosmos. The SDK or service can return fewer records than requested; this is not a byte limit. |
+| Local GZIP checkpoint | `noSqlMaxPageBytesMiB` / `gremlinMaxPageBytesMiB` | Target uncompressed UTF-8 JSONL bytes per resumable checkpoint file. Records remain whole; an unusually large single record can exceed the target and is logged. Compressed `.gz` size is normally smaller and is not the control boundary. |
+| Blob transfer | `transferBlockSizeMiB` | Backup: Worker-to-Blob committed/uncommitted block size. Restore: Blob-to-Worker ranged download buffer. It does not change the Cosmos item or source-page limits. |
+| Target writes | `restore.resume.writeConcurrency` | Future Apply-only Worker-to-Cosmos request concurrency. It is not used by read-only Plan and remains separate from the RU budget. |
+
+NoSQL splits one SDK response into one or more GZIP checkpoint files at record
+boundaries. The continuation token advances atomically only after every chunk
+from that response has been written and recorded in SQLite. Reducing
+`noSqlPageSize` and `noSqlMaxPageBytesMiB` lowers the amount of source work that
+must be repeated after a crash, at the cost of more requests and more checkpoint
+files. Changing either value for an operation is not compatible with its
+existing checkpoint; use a new backup ID or explicitly remove the stale local
+and Blob staging state.
 
 Backup progress is stored in two layers:
 
@@ -696,10 +731,14 @@ NoSQL export:
 - Applies a token bucket keyed to consumed request units.
 - Honors the Cosmos SDK 429 retry policy and SDK `Retry-After` handling.
 - Persists Feed Range continuation tokens after each GZIP page.
+- Uses configured `noSqlPageSize` and splits one SDK response at
+  `noSqlMaxPageBytesMiB` record boundaries.
 - Reuses verified page files and atomically concatenates them into the final
   range part after the last page has completed.
 - Persists Change Feed start and end continuation tokens separately from local
   page files.
+- Uses `backup.noSqlChangeFeedMode`; AVD pages validate and retain each raw
+  create/replace/delete envelope, including delete identity metadata.
 
 Gremlin export:
 
@@ -707,7 +746,9 @@ Gremlin export:
 - Applies the same token bucket.
 - Retries transient/429 responses with `Retry-After` when valid and exponential
   backoff otherwise.
-- Uses bounded 500-row `range` pages and streams each page to its own GZIP part.
+- Uses configurable `range` pages bounded by `gremlinPageSize`.
+- Uses configured `gremlinPageSize` and `gremlinMaxPageBytesMiB`; one traversal
+  response can produce multiple normalized GZIP checkpoint parts.
 - Extracts both edge endpoints with labels and partition keys.
 - Resumes only verified compressed parts. The SQLite checkpoint records the next
   offset and label totals; a missing/corrupt part restarts that graph stream.
@@ -719,10 +760,19 @@ ARM metadata reads:
 
 ### 14.1 NoSQL deletes and Change Feed mode
 
-The implementation still uses `LatestVersion`; enablement on the Cosmos account
-alone does not change the LTRTool mode. `LatestVersion` records creates/updates
-but does not provide delete events. To make deletes available to a future AVD
-implementation:
+LTRTool supports both NoSQL Change Feed modes. The backward-compatible default
+is `LatestVersion`, which records create/update changes but omits deletes and
+may collapse intermediate versions. To capture deletes, set:
+
+```json
+{
+  "backup": {
+    "noSqlChangeFeedMode": "AllVersionsAndDeletes"
+  }
+}
+```
+
+Before selecting that mode:
 
 1. Select an Azure Cosmos DB for NoSQL account. This mode isn't available for
    Gremlin, MongoDB, Cassandra, Table, or PostgreSQL accounts.
@@ -748,15 +798,20 @@ implementation:
    `properties.enableAllVersionsAndDeletesChangeFeed=true`; use the current
    Azure China ARM endpoint and a supported preview API version.
 5. Verify the account is in Continuous mode and the feature shows enabled before
-   changing an application to `ChangeFeedMode.AllVersionsAndDeletes`.
+   changing LTRTool to `AllVersionsAndDeletes`.
 
 AVD retains changes only inside the selected continuous-backup window and
 cannot start from the beginning or an arbitrary past timestamp. It must start
-from `Now` or a valid continuation token. Delete events include identity and
+from `Now` or a valid continuation token. Accounts that have ever merged a
+partition or currently have partition merge enabled are unsupported for this
+mode. Delete events include identity and
 operation metadata, not the previous item value. LTRTool's backup/checksum format
-and restore execution must be extended to preserve and apply those delete
-events; current monthly exports must continue to be described as
-LatestVersion/No-delete until that implementation is complete.
+preserves the raw AVD `current`/`metadata` envelope in each sealed Change Feed
+file. The manifest records the per-container mode, and restore planning rejects
+malformed or unsupported operation envelopes. For AVD input, the read-only
+restore planner replays create, replace, and delete identities in order to
+validate the expected post-replay item count. Actual target writes, including
+Cosmos `DeleteItem` replay, remain blocked until restore `Apply` is implemented.
 
 ## 15. Operational controls
 
@@ -812,7 +867,11 @@ Restore settings are nested under the root `restore` property:
 | `writeMode` | `CreateOnly` requires an empty target. `Upsert` records explicit future whole-record replacement intent and permits planning a nonempty target; it does not execute writes or simulate every item conflict. |
 | `workingDirectory` | Local restore cache, disk-backed identity index, and JSON plan root. Defaults to `cosmos-ltr-restore` under the OS temporary directory. |
 | `maxRuPerSecond` | Budget for target data-read preflight, using the existing request-charge throttle. |
-| `restore.resume` | Future restore download/write checkpoint and transfer settings. It is present in the unified configuration but restore execution is still Plan-only. |
+| `resume.enabled` | Reserved restore checkpoint switch. Plan mode is always read-only and does not yet persist a reusable download/write checkpoint. |
+| `resume.stateDirectory` | Reserved safe path, relative to `workingDirectory`, for a future Apply checkpoint. Plan mode uses a unique per-plan directory instead. |
+| `resume.transferBlockSizeMiB` | Blob range-download buffer used while the selected Recovery Set is downloaded. Valid range: 1-256 MiB; default `32`. |
+| `resume.leaseDurationSeconds` | Reserved operation-lease duration for future Apply execution. Valid range: 15-60 seconds; default `60`. |
+| `resume.writeConcurrency` | Reserved Worker-to-Cosmos write concurrency for future Apply execution. Valid range: 1-64; default `4`. It is validated now but not used by Plan. |
 
 Target databases and containers/graphs must already exist. Planning checks
 partition-key paths/kind/version, unique-key policy, and default TTL; indexing
@@ -838,7 +897,10 @@ The plan downloads and verifies the entire selected monthly Recovery Set, even
 when only some resources are mapped. Allow space for the downloaded files and
 the SQLite identity index. NoSQL documents and Gremlin identities are inspected
 using streaming GZIP reads and a disk-backed index rather than loading all
-records into memory.
+records into memory. `resume.transferBlockSizeMiB` controls the Azure Blob
+stream's ranged-download buffer. Download offsets and completed-file checkpoints
+are not persisted yet because Apply/resume execution has not been implemented;
+rerunning Plan therefore downloads into a new plan directory.
 
 The cache contains backup data and identifiers. Restrict its parent-directory
 ACL on Windows; new per-plan directories use owner-only permissions on Linux.
@@ -875,8 +937,9 @@ Blob. The JSON plan is a local audit report, not a runtime-log sink.
   markers, checksum coverage gaps, size/hash/count mismatches, unsafe paths,
   and unknown payload formats are rejected.
 - NoSQL planning validates full-export records and Change Feed overlays by
-  `id` and partition-key values. LatestVersion does not capture deletes, so the
-  result is not an exact point-in-time recovery guarantee.
+  `id` and partition-key values. LatestVersion omits deletes;
+  AllVersionsAndDeletes replays delete identities for validation. Neither mode
+  is described as an account-wide transactional snapshot.
 - Gremlin planning accepts only schema-v2 part files. It validates all vertices
   before edges, vertex/edge label counts, endpoint partition keys, and endpoint
   references. Missing, duplicate, or contradictory identities and unsupported
@@ -902,7 +965,6 @@ Pester after building Release; they require PowerShell 7.6 to load .NET 10 assem
 - Provisioning Cosmos DB, Storage, Automation, VM, VNet, or private endpoints.
 - Actual restore writes from Recovery Sets (only read-only planning is implemented).
 - Continuous incremental backup.
-- NoSQL All Versions and Deletes Change Feed.
 - Rehydration of Archive-tier data.
 - Recovery of networking, RBAC, or VM state.
 - Gremlin PITR orchestration, temporary-account creation/isolation/deletion, and

@@ -4,6 +4,7 @@ using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Azure.Core;
+using CosmosLab.Common;
 using Microsoft.Azure.Cosmos;
 using Serilog;
 
@@ -14,14 +15,22 @@ public sealed class NoSqlExportService
     private readonly RequestChargeThrottle throttle;
     private readonly CosmosMetadataService metadata;
     private readonly ILogger logger;
+    private readonly int pageSize;
+    private readonly long maxPageBytes;
+    private readonly CosmosLab.Common.NoSqlChangeFeedMode changeFeedMode;
 
     public NoSqlExportService(
         RequestChargeThrottle throttle,
         CosmosMetadataService metadata,
+        LtrResumeSettings resume,
+        CosmosLab.Common.NoSqlChangeFeedMode changeFeedMode,
         ILogger logger)
     {
         this.throttle = throttle;
         this.metadata = metadata;
+        pageSize = resume.NoSqlPageSize;
+        maxPageBytes = resume.NoSqlMaxPageBytes;
+        this.changeFeedMode = changeFeedMode;
         this.logger = logger.ForContext<NoSqlExportService>();
     }
 
@@ -54,10 +63,19 @@ public sealed class NoSqlExportService
         var positions = new List<ChangeFeedPosition>();
         var samples = new List<SampleQueryValidation>();
         var itemCounts = new Dictionary<string, long>(StringComparer.Ordinal);
-        var warnings = new List<string>
+        var warnings = new List<string>();
+        if (changeFeedMode == CosmosLab.Common.NoSqlChangeFeedMode.LatestVersion &&
+            options.ChangeFeedCatchUpSeconds > 0)
         {
-            "NoSQL sealing uses LatestVersion Change Feed; delete operations require All Versions and Deletes and are not captured in this recovery-set format yet."
-        };
+            warnings.Add(
+                "NoSQL sealing uses LatestVersion Change Feed; create/update changes are captured, but deletes and intermediate versions are not.");
+        }
+        if (changeFeedMode == CosmosLab.Common.NoSqlChangeFeedMode.AllVersionsAndDeletes &&
+            options.ChangeFeedCatchUpSeconds > 0)
+        {
+            warnings.Add(
+                "NoSQL All Versions and Deletes Change Feed continuation must remain within the account's Continuous Backup retention window.");
+        }
 
         var accountMetadataFile = await CheckpointedJsonFile.WriteAsync(
             workRoot, "metadata/account.json", account.Metadata, 0,
@@ -100,7 +118,9 @@ public sealed class NoSqlExportService
                 containerName,
                 "NoSql",
                 containerSnapshot.Metadata,
-                result.ChangeFeedPositions.Length == 0 ? "NotRequested" : "LatestVersion",
+                result.ChangeFeedPositions.Length == 0
+                    ? "NotRequested"
+                    : changeFeedMode.ToString(),
                 options.ChangeFeedCatchUpSeconds > 0,
                 result.ItemCount,
                 result.RequestCharge));
@@ -176,6 +196,7 @@ public sealed class NoSqlExportService
                         entry.index,
                         target,
                         containerName,
+                        workRoot,
                         checkpoints,
                         token);
                     cursors[cursor.FeedRangeJson] = cursor;
@@ -256,8 +277,10 @@ public sealed class NoSqlExportService
             cancellationToken: cancellationToken);
         var pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
         if (state is not null &&
-            (state.SchemaVersion != 1 ||
+            (state.SchemaVersion != 2 ||
              state.FeedRangeJson != feedRangeJson ||
+             state.PageSize != pageSize ||
+             state.MaxUncompressedBytes != maxPageBytes ||
              state.NextPage != pageFiles.Length))
         {
             await checkpoints.ResetAsync(scope, pagePrefix, cancellationToken);
@@ -265,7 +288,15 @@ public sealed class NoSqlExportService
             pageFiles = [];
         }
         state ??= new NoSqlPageCheckpoint(
-            1, feedRangeJson, null, 0, 0, 0, false);
+            2,
+            feedRangeJson,
+            pageSize,
+            maxPageBytes,
+            null,
+            0,
+            0,
+            0,
+            false);
         var localPath = Path.Combine(workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
         while (!state.Complete)
         {
@@ -275,7 +306,7 @@ public sealed class NoSqlExportService
                 continuationToken: state.ContinuationToken,
                 requestOptions: new QueryRequestOptions
                 {
-                    MaxItemCount = 500,
+                    MaxItemCount = pageSize,
                     PopulateIndexMetrics = true,
                     PriorityLevel = PriorityLevel.Low
                 });
@@ -284,29 +315,34 @@ public sealed class NoSqlExportService
                 var page = await iterator.ReadNextAsync(cancellationToken);
                 await throttle.AcquireAsync(page.RequestCharge, cancellationToken);
                 var lines = page.Select(item => item.ToJsonString()).ToArray();
-                var pagePath = $"{pagePrefix}page-{state.NextPage + 1:D8}.json.gz";
-                var pageLocalPath = Path.Combine(
-                    workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
-                await GzipJsonLines.WriteAtomicallyAsync(
-                    pageLocalPath, lines, cancellationToken);
-                var pageFile = await FileIntegrity.CreateRecordAsync(
-                    pagePath, workRoot, lines.LongLength, page.RequestCharge, cancellationToken);
+                var pageFilesWritten = await WriteCheckpointChunksAsync(
+                    workRoot,
+                    pagePrefix,
+                    state.NextPage,
+                    lines,
+                    page.RequestCharge,
+                    target.DatabaseName,
+                    containerName,
+                    cancellationToken);
                 var next = new NoSqlPageCheckpoint(
-                    1,
+                    2,
                     feedRangeJson,
+                    pageSize,
+                    maxPageBytes,
                     page.ContinuationToken,
-                    state.NextPage + 1,
+                    state.NextPage + pageFilesWritten.Length,
                     state.ItemCount + lines.LongLength,
                     state.RequestCharge + page.RequestCharge,
                     !iterator.HasMoreResults);
-                await checkpoints.RecordFileAndCheckpointAsync(
-                    pageFile, scope, next, cancellationToken: cancellationToken);
+                await checkpoints.RecordFilesAndCheckpointAsync(
+                    pageFilesWritten, scope, next, cancellationToken: cancellationToken);
                 state = next;
                 logger.Information(
                     "NoSQL export page checkpointed. Database={Database} Container={Container} " +
-                    "Range={Range} Page={Page} Items={Items} RequestCharge={RequestCharge}",
+                    "Range={Range} PageCount={PageCount} SdkItems={SdkItems} " +
+                    "CheckpointChunks={CheckpointChunks} RequestCharge={RequestCharge}",
                     target.DatabaseName, containerName, rangeIndex + 1,
-                    state.NextPage, lines.LongLength, page.RequestCharge);
+                    state.NextPage, lines.LongLength, pageFilesWritten.Length, page.RequestCharge);
                 if (next.Complete)
                 {
                     break;
@@ -352,33 +388,62 @@ public sealed class NoSqlExportService
         int index,
         LtrTarget target,
         string containerName,
+        string workRoot,
         BackupCheckpointStore checkpoints,
         CancellationToken cancellationToken)
     {
         var scope = $"nosql:changefeed-start:{target.DatabaseName}:{containerName}:{index + 1:D5}";
+        var pagePrefix =
+            $".pages/changefeed/{target.DatabaseName}/{containerName}/range-{index + 1:D5}/";
         var saved = await checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
             scope, cancellationToken: cancellationToken);
         var feedRangeJson = range.ToJsonString();
+        var pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
         if (saved is not null)
         {
-            if (saved.SchemaVersion != 1 || saved.FeedRangeJson != feedRangeJson)
+            if (saved.SchemaVersion != 2 ||
+                saved.PageSize != pageSize ||
+                saved.MaxUncompressedBytes != maxPageBytes ||
+                EffectiveCheckpointMode(saved.ChangeFeedMode) !=
+                    changeFeedMode.ToString() ||
+                saved.FeedRangeJson != feedRangeJson ||
+                saved.NextPage != pageFiles.Length)
             {
-                throw new InvalidOperationException(
-                    "The saved Change Feed cursor belongs to a different Feed Range.");
+                logger.Warning(
+                    "Discarding incompatible Change Feed start checkpoint. " +
+                    "Database={Database} Container={Container} Range={Range}",
+                    target.DatabaseName, containerName, index + 1);
+                await checkpoints.ResetAsync(scope, pagePrefix, cancellationToken);
+                saved = null;
             }
-            logger.Information(
-                "Change Feed start cursor resumed. Database={Database} Container={Container} Range={Range}",
-                target.DatabaseName, containerName, index + 1);
-            return new ChangeFeedCursor(
-                index, saved.FeedRangeJson, saved.ContinuationToken,
-                saved.InitialDocuments, saved.RequestCharge);
+            else if (saved.Complete)
+            {
+                logger.Information(
+                    "Change Feed start cursor resumed. Database={Database} Container={Container} Range={Range}",
+                    target.DatabaseName, containerName, index + 1);
+                return new ChangeFeedCursor(
+                    index, saved.FeedRangeJson, saved.ContinuationToken,
+                    saved.RequestCharge);
+            }
         }
+        var state = saved ?? new NoSqlChangeFeedStartCheckpoint(
+            2,
+            pageSize,
+            maxPageBytes,
+            changeFeedMode.ToString(),
+            feedRangeJson,
+            string.Empty,
+            0,
+            0,
+            0,
+            false);
+        var startFrom = string.IsNullOrWhiteSpace(state.ContinuationToken)
+            ? ChangeFeedStartFrom.Now(range)
+            : ChangeFeedStartFrom.ContinuationToken(state.ContinuationToken);
         using var iterator = container.GetChangeFeedStreamIterator(
-            ChangeFeedStartFrom.Now(range),
-            ChangeFeedMode.LatestVersion,
-            new ChangeFeedRequestOptions { PageSizeHint = 500 });
-        var documents = new List<string>();
-        double requestCharge = 0;
+            startFrom,
+            ToSdkChangeFeedMode(),
+            new ChangeFeedRequestOptions { PageSizeHint = pageSize });
         while (true)
         {
             ResponseMessage response;
@@ -392,39 +457,68 @@ public sealed class NoSqlExportService
                     "Could not initialize Change Feed cursor for {Database}/{Container} range={Range}. Status={Status} ActivityId={ActivityId} Diagnostics={Diagnostics}",
                     target.DatabaseName, containerName, index + 1,
                     error.StatusCode, error.ActivityId, error.Diagnostics);
+                if (CreateChangeFeedReadException(
+                    "initialize", target.DatabaseName, containerName, index, error)
+                    is { } featureError)
+                {
+                    throw featureError;
+                }
                 throw;
             }
             using (response)
             {
                 var charge = response.Headers.RequestCharge;
                 await throttle.AcquireAsync(charge, cancellationToken);
-                requestCharge += charge;
+                var requestCharge = state.RequestCharge + charge;
+                var continuation = response.ContinuationToken;
+                if (string.IsNullOrWhiteSpace(continuation))
+                {
+                    throw new InvalidDataException(
+                        $"Change Feed range {index + 1} did not return a continuation token.");
+                }
                 if (response.StatusCode == HttpStatusCode.NotModified)
                 {
-                    if (string.IsNullOrWhiteSpace(response.ContinuationToken))
+                    state = state with
                     {
-                        throw new InvalidDataException(
-                            $"Change Feed range {index + 1} did not return a start continuation token.");
-                    }
-                    var cursor = new ChangeFeedCursor(
-                        index, feedRangeJson, response.ContinuationToken,
-                        documents, requestCharge);
+                        ContinuationToken = continuation,
+                        RequestCharge = requestCharge,
+                        Complete = true
+                    };
                     await checkpoints.SetCheckpointAsync(
                         scope,
-                        new NoSqlChangeFeedStartCheckpoint(
-                            1,
-                            cursor.FeedRangeJson,
-                            cursor.StartContinuationToken,
-                            [.. documents],
-                            cursor.RequestCharge),
+                        state,
                         cancellationToken: cancellationToken);
                     logger.Information(
                         "Change Feed start cursor checkpointed. Database={Database} Container={Container} Range={Range} Changes={ChangeCount}",
-                        target.DatabaseName, containerName, index + 1, documents.Count);
-                    return cursor;
+                        target.DatabaseName, containerName, index + 1, state.ItemCount);
+                    return new ChangeFeedCursor(
+                        index, feedRangeJson, continuation, requestCharge);
                 }
                 response.EnsureSuccessStatusCode();
-                documents.AddRange(await ReadChangeFeedDocumentsAsync(response));
+                var documents = await ReadChangeFeedDocumentsAsync(response, changeFeedMode);
+                var files = await WriteCheckpointChunksAsync(
+                    workRoot,
+                    pagePrefix,
+                    state.NextPage,
+                    documents,
+                    charge,
+                    target.DatabaseName,
+                    containerName,
+                    cancellationToken);
+                state = state with
+                {
+                    ContinuationToken = continuation,
+                    NextPage = state.NextPage + files.Length,
+                    ItemCount = state.ItemCount + documents.Count,
+                    RequestCharge = requestCharge
+                };
+                await checkpoints.RecordFilesAndCheckpointAsync(
+                    files, scope, state, cancellationToken: cancellationToken);
+                logger.Information(
+                    "Change Feed start page checkpointed. Database={Database} Container={Container} " +
+                    "Range={Range} PageCount={PageCount} Changes={ChangeCount} RequestCharge={RequestCharge}",
+                    target.DatabaseName, containerName, index + 1,
+                    state.NextPage, documents.Count, charge);
             }
         }
     }
@@ -459,36 +553,45 @@ public sealed class NoSqlExportService
         var state = await checkpoints.GetCheckpointAsync<NoSqlChangeFeedCheckpoint>(
             scope, cancellationToken: cancellationToken);
         var pageFiles = await checkpoints.GetFilesAsync(pagePrefix, cancellationToken);
+        var startState = await checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
+            $"nosql:changefeed-start:{target.DatabaseName}:{containerName}:{cursor.Index + 1:D5}",
+            cancellationToken: cancellationToken);
+        if (startState is null ||
+            !startState.Complete ||
+            startState.ContinuationToken != cursor.StartContinuationToken ||
+            startState.PageSize != pageSize ||
+            startState.MaxUncompressedBytes != maxPageBytes ||
+            EffectiveCheckpointMode(startState.ChangeFeedMode) !=
+                changeFeedMode.ToString() ||
+            startState.NextPage > pageFiles.Length)
+        {
+            throw new InvalidDataException(
+                "The persisted Change Feed start checkpoint is incomplete or inconsistent.");
+        }
         if (state is not null &&
-            (state.SchemaVersion != 1 ||
+            (state.SchemaVersion != 2 ||
+             state.PageSize != pageSize ||
+             state.MaxUncompressedBytes != maxPageBytes ||
+             EffectiveCheckpointMode(state.ChangeFeedMode) !=
+                changeFeedMode.ToString() ||
              state.StartContinuationToken != cursor.StartContinuationToken ||
              state.NextPage != pageFiles.Length))
         {
-            await checkpoints.ResetAsync(scope, pagePrefix, cancellationToken);
-            state = null;
-            pageFiles = [];
+            throw new InvalidDataException(
+                "The persisted Change Feed catch-up checkpoint is incompatible with its page files. " +
+                "Use a new backup ID for a fresh export.");
         }
         state ??= new NoSqlChangeFeedCheckpoint(
-            1, cursor.StartContinuationToken, cursor.StartContinuationToken,
-            0, 0, cursor.RequestCharge, false);
-        if (!state.Complete && state.NextPage == 0 && cursor.InitialDocuments.Count != 0)
-        {
-            var pagePath = $"{pagePrefix}page-00000001.json.gz";
-            var pageLocalPath = Path.Combine(
-                workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
-            await GzipJsonLines.WriteAtomicallyAsync(
-                pageLocalPath, cursor.InitialDocuments, cancellationToken);
-            var initialFile = await FileIntegrity.CreateRecordAsync(
-                pagePath, workRoot, cursor.InitialDocuments.Count, cursor.RequestCharge,
-                cancellationToken);
-            state = state with
-            {
-                NextPage = 1,
-                ItemCount = cursor.InitialDocuments.Count
-            };
-            await checkpoints.RecordFileAndCheckpointAsync(
-                initialFile, scope, state, cancellationToken: cancellationToken);
-        }
+            2,
+            pageSize,
+            maxPageBytes,
+            changeFeedMode.ToString(),
+            cursor.StartContinuationToken,
+            cursor.StartContinuationToken,
+            startState.NextPage,
+            startState.ItemCount,
+            startState.RequestCharge,
+            false);
 
         var continuation = state.EndContinuationToken ?? state.StartContinuationToken;
         var deadline = DateTimeOffset.UtcNow.AddSeconds(options.ChangeFeedCatchUpSeconds);
@@ -496,8 +599,8 @@ public sealed class NoSqlExportService
         {
             using var iterator = container.GetChangeFeedStreamIterator(
                 ChangeFeedStartFrom.ContinuationToken(continuation),
-                ChangeFeedMode.LatestVersion,
-                new ChangeFeedRequestOptions { PageSizeHint = 500 });
+                ToSdkChangeFeedMode(),
+                new ChangeFeedRequestOptions { PageSizeHint = pageSize });
             ResponseMessage response;
             try
             {
@@ -509,6 +612,12 @@ public sealed class NoSqlExportService
                     "Change Feed sealing failed for {Database}/{Container} range={Range}. Status={Status} ActivityId={ActivityId} Diagnostics={Diagnostics}",
                     target.DatabaseName, containerName, cursor.Index + 1,
                     error.StatusCode, error.ActivityId, error.Diagnostics);
+                if (CreateChangeFeedReadException(
+                    "seal", target.DatabaseName, containerName, cursor.Index, error)
+                    is { } featureError)
+                {
+                    throw featureError;
+                }
                 throw;
             }
             using (response)
@@ -533,7 +642,7 @@ public sealed class NoSqlExportService
                     break;
                 }
                 response.EnsureSuccessStatusCode();
-                var lines = await ReadChangeFeedDocumentsAsync(response);
+                var lines = await ReadChangeFeedDocumentsAsync(response, changeFeedMode);
                 if (lines.Count == 0)
                 {
                     state = state with
@@ -545,27 +654,30 @@ public sealed class NoSqlExportService
                         scope, state, cancellationToken: cancellationToken);
                     continue;
                 }
-                var pagePath = $"{pagePrefix}page-{state.NextPage + 1:D8}.json.gz";
-                var pageLocalPath = Path.Combine(
-                    workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
-                await GzipJsonLines.WriteAtomicallyAsync(
-                    pageLocalPath, lines, cancellationToken);
-                var pageFile = await FileIntegrity.CreateRecordAsync(
-                    pagePath, workRoot, lines.Count, charge, cancellationToken);
+                var pageFilesWritten = await WriteCheckpointChunksAsync(
+                    workRoot,
+                    pagePrefix,
+                    state.NextPage,
+                    lines,
+                    charge,
+                    target.DatabaseName,
+                    containerName,
+                    cancellationToken);
                 state = state with
                 {
                     EndContinuationToken = continuation,
-                    NextPage = state.NextPage + 1,
+                    NextPage = state.NextPage + pageFilesWritten.Length,
                     ItemCount = state.ItemCount + lines.Count,
                     RequestCharge = requestCharge
                 };
-                await checkpoints.RecordFileAndCheckpointAsync(
-                    pageFile, scope, state, cancellationToken: cancellationToken);
+                await checkpoints.RecordFilesAndCheckpointAsync(
+                    pageFilesWritten, scope, state, cancellationToken: cancellationToken);
                 logger.Information(
                     "Change Feed page checkpointed. Database={Database} Container={Container} " +
-                    "Range={Range} Page={Page} Changes={ChangeCount} RequestCharge={RequestCharge}",
+                    "Range={Range} PageCount={PageCount} Changes={ChangeCount} " +
+                    "CheckpointChunks={CheckpointChunks} RequestCharge={RequestCharge}",
                     target.DatabaseName, containerName, cursor.Index + 1,
-                    state.NextPage, lines.Count, charge);
+                    state.NextPage, lines.Count, pageFilesWritten.Length, charge);
             }
         }
         if (!state.Complete)
@@ -649,8 +761,48 @@ public sealed class NoSqlExportService
             databaseName, containerName, query, resultCount, requestCharge, passed);
     }
 
+    private async Task<LocalRecoveryFile[]> WriteCheckpointChunksAsync(
+        string workRoot,
+        string pagePrefix,
+        int nextPage,
+        IReadOnlyList<string> lines,
+        double requestCharge,
+        string databaseName,
+        string containerName,
+        CancellationToken cancellationToken)
+    {
+        var chunks = JsonLinePageChunker.Chunk(lines, maxPageBytes);
+        var files = new List<LocalRecoveryFile>(chunks.Length);
+        for (var index = 0; index < chunks.Length; index++)
+        {
+            var chunk = chunks[index];
+            if (chunk.UncompressedBytes > maxPageBytes)
+            {
+                logger.Warning(
+                    "A single NoSQL document exceeds the configured page-byte target. " +
+                    "It will remain unsplit. Database={Database} Container={Container} " +
+                    "UncompressedBytes={UncompressedBytes} ConfiguredMaximum={ConfiguredMaximum}",
+                    databaseName, containerName, chunk.UncompressedBytes, maxPageBytes);
+            }
+            var pagePath =
+                $"{pagePrefix}page-{nextPage + index + 1:D8}.json.gz";
+            var pageLocalPath = Path.Combine(
+                workRoot, pagePath.Replace('/', Path.DirectorySeparatorChar));
+            await GzipJsonLines.WriteAtomicallyAsync(
+                pageLocalPath, chunk.Lines, cancellationToken);
+            files.Add(await FileIntegrity.CreateRecordAsync(
+                pagePath,
+                workRoot,
+                chunk.Lines.LongLength,
+                index == 0 ? requestCharge : 0,
+                cancellationToken));
+        }
+        return [.. files];
+    }
+
     private static async Task<IReadOnlyList<string>> ReadChangeFeedDocumentsAsync(
-        ResponseMessage response)
+        ResponseMessage response,
+        CosmosLab.Common.NoSqlChangeFeedMode changeFeedMode)
     {
         if (response.Content is null)
         {
@@ -662,9 +814,55 @@ public sealed class NoSqlExportService
         {
             throw new InvalidDataException("Change Feed response did not contain a Documents array.");
         }
-        return documents.EnumerateArray()
-            .Select(item => item.GetRawText())
-            .ToArray();
+        var records = new List<string>(documents.GetArrayLength());
+        foreach (var item in documents.EnumerateArray())
+        {
+            if (changeFeedMode ==
+                CosmosLab.Common.NoSqlChangeFeedMode.AllVersionsAndDeletes)
+            {
+                _ = NoSqlChangeFeedEvent.Parse(item);
+            }
+            records.Add(item.GetRawText());
+        }
+        return records;
+    }
+
+    private Microsoft.Azure.Cosmos.ChangeFeedMode ToSdkChangeFeedMode() =>
+        changeFeedMode switch
+        {
+            CosmosLab.Common.NoSqlChangeFeedMode.LatestVersion =>
+                Microsoft.Azure.Cosmos.ChangeFeedMode.LatestVersion,
+            CosmosLab.Common.NoSqlChangeFeedMode.AllVersionsAndDeletes =>
+                Microsoft.Azure.Cosmos.ChangeFeedMode.AllVersionsAndDeletes,
+            _ => throw new InvalidOperationException(
+                $"Unsupported NoSQL Change Feed mode '{changeFeedMode}'.")
+        };
+
+    private static string EffectiveCheckpointMode(string? value) =>
+        string.IsNullOrWhiteSpace(value)
+            ? CosmosLab.Common.NoSqlChangeFeedMode.LatestVersion.ToString()
+            : value;
+
+    private InvalidOperationException? CreateChangeFeedReadException(
+        string stage,
+        string databaseName,
+        string containerName,
+        int rangeIndex,
+        CosmosException error)
+    {
+        if (changeFeedMode !=
+                CosmosLab.Common.NoSqlChangeFeedMode.AllVersionsAndDeletes ||
+            error.StatusCode != HttpStatusCode.BadRequest)
+        {
+            return null;
+        }
+        var guidance = stage == "seal"
+            ? "The saved continuation token is no longer valid within the Continuous Backup retention window; use a new backup ID to start a fresh export."
+            : "Verify that Continuous Backup and the account-level All versions and deletes change feed feature are enabled and active.";
+        return new InvalidOperationException(
+            $"Could not {stage} AllVersionsAndDeletes Change Feed for " +
+            $"{databaseName}/{containerName} range {rangeIndex + 1}. {guidance}",
+            error);
     }
 
     private static async Task<T[]> RunConcurrentAsync<T>(
@@ -693,7 +891,6 @@ public sealed record ChangeFeedCursor(
     int Index,
     string FeedRangeJson,
     string StartContinuationToken,
-    IReadOnlyList<string> InitialDocuments,
     double RequestCharge);
 
 public sealed record ChangeFeedCatchUpResult(

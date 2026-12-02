@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text;
 using CosmosLab.Common;
 using Serilog;
 
@@ -22,14 +23,28 @@ public sealed class BackupResumeTests
                 root, resume, descriptor, logger, started);
             var operationRoot = checkpoint.OperationRoot;
             var relative = ".pages/data/db/items/range-00001/page-00000001.json.gz";
+            var secondRelative =
+                ".pages/data/db/items/range-00001/page-00000002.json.gz";
             await GzipJsonLines.WriteAtomicallyAsync(
                 Local(operationRoot, relative), ["{\"id\":\"a\"}"]);
+            await GzipJsonLines.WriteAtomicallyAsync(
+                Local(operationRoot, secondRelative), ["{\"id\":\"b\"}"]);
             var file = await FileIntegrity.CreateRecordAsync(relative, operationRoot, 1, 2.5);
-            await checkpoint.RecordFileAndCheckpointAsync(
-                file,
+            var secondFile = await FileIntegrity.CreateRecordAsync(
+                secondRelative, operationRoot, 1, 0);
+            await checkpoint.RecordFilesAndCheckpointAsync(
+                [file, secondFile],
                 "nosql:data:db:items:00001",
                 new NoSqlPageCheckpoint(
-                    1, "range-json", "continuation-1", 1, 1, 2.5, false));
+                    2,
+                    "range-json",
+                    500,
+                    64L * 1024 * 1024,
+                    "continuation-1",
+                    2,
+                    2,
+                    2.5,
+                    false));
             Assert.AreEqual(started, checkpoint.StartedUtc);
             await checkpoint.DisposeAsync();
 
@@ -41,8 +56,8 @@ public sealed class BackupResumeTests
                 var cursor = await resumed.GetCheckpointAsync<NoSqlPageCheckpoint>(
                     "nosql:data:db:items:00001");
                 Assert.AreEqual("continuation-1", cursor!.ContinuationToken);
-                Assert.AreEqual(1L, cursor.ItemCount);
-                Assert.AreEqual(1, cursor.NextPage);
+                Assert.AreEqual(2L, cursor.ItemCount);
+                Assert.AreEqual(2, cursor.NextPage);
                 Assert.AreEqual(2.5, cursor.RequestCharge);
                 Assert.AreEqual(descriptor.Fingerprint, resumed.Fingerprint);
             }
@@ -110,7 +125,12 @@ public sealed class BackupResumeTests
     {
         var root = TestRoot();
         using var logger = new LoggerConfiguration().CreateLogger();
-        var descriptor = Descriptor() with { Api = "Gremlin" };
+        var descriptor = Descriptor() with
+        {
+            Api = "Gremlin",
+            SourceCheckpointProfile =
+                "Gremlin|schema=2|pageSize=2|maxPageBytes=67108864"
+        };
         var rows = new[]
         {
             RawVertex("v1", "person", "p1"),
@@ -121,8 +141,11 @@ public sealed class BackupResumeTests
         {
             var firstRun = BackupCheckpointStore.Create(
                 root, Resume(), descriptor, logger);
+            var exporterResume = Resume() with { GremlinPageSize = 2 };
             var exporter = new GremlinPagedExporter(
-                new GremlinQueryExecutor(new RequestChargeThrottle(10_000), logger), logger);
+                new GremlinQueryExecutor(new RequestChargeThrottle(10_000), logger),
+                logger,
+                exporterResume);
             try
             {
                 await exporter.ExportAsync(
@@ -140,8 +163,7 @@ public sealed class BackupResumeTests
                             rows.Skip(skip).Take(count).ToArray(), 1));
                     },
                     row => GremlinRecoveryFormat.NormalizeVertex(row, "pk"),
-                    pageSize: 2,
-                    firstRun);
+                    checkpoints: firstRun);
                 Assert.Fail("The simulated interruption was not raised.");
             }
             catch (IOException)
@@ -164,8 +186,7 @@ public sealed class BackupResumeTests
                         rows.Skip(skip).Take(count).ToArray(), 1));
                 },
                 row => GremlinRecoveryFormat.NormalizeVertex(row, "pk"),
-                pageSize: 2,
-                resumedRun);
+                checkpoints: resumedRun);
 
             CollectionAssert.AreEqual(new[] { 2 }, offsets);
             Assert.HasCount(2, result.Files);
@@ -195,6 +216,59 @@ public sealed class BackupResumeTests
         CollectionAssert.AreEqual(first.BlockIds, same.BlockIds);
         Assert.AreNotEqual(first.BlockIds[0], changed.BlockIds[0]);
         Assert.IsTrue(first.BlockIds.All(id => id.Length == 44));
+    }
+
+    [TestMethod]
+    public void ChangingPagePolicyChangesOperationFingerprint()
+    {
+        var original = Descriptor();
+        var changed = original with
+        {
+            SourceCheckpointProfile =
+                "NoSql|pageSize=250|maxPageBytes=33554432"
+        };
+
+        Assert.AreNotEqual(original.Fingerprint, changed.Fingerprint);
+        var changedMode = original with
+        {
+            SourceCheckpointProfile =
+                "NoSql|changeFeedMode=AllVersionsAndDeletes|" +
+                "pageSize=500|maxPageBytes=67108864"
+        };
+        Assert.AreNotEqual(original.Fingerprint, changedMode.Fingerprint);
+
+        var gremlin = original with
+        {
+            Api = "Gremlin",
+            SourceCheckpointProfile =
+                "Gremlin|schema=2|pageSize=250|maxPageBytes=33554432"
+        };
+        var changedGremlin = gremlin with
+        {
+            SourceCheckpointProfile =
+                "Gremlin|schema=2|pageSize=500|maxPageBytes=33554432"
+        };
+        Assert.AreNotEqual(gremlin.Fingerprint, changedGremlin.Fingerprint);
+    }
+
+    [TestMethod]
+    public void JsonLineChunksRespectByteTargetWithoutSplittingRecords()
+    {
+        var lines = new[] { "aaa", "bbbb", "ccccc" };
+        var target = Encoding.UTF8.GetByteCount(
+            "aaa" + Environment.NewLine + "bbbb" + Environment.NewLine);
+
+        var chunks = JsonLinePageChunker.Chunk(lines, target);
+
+        Assert.HasCount(2, chunks);
+        CollectionAssert.AreEqual(lines[..2], chunks[0].Lines);
+        CollectionAssert.AreEqual(lines[2..], chunks[1].Lines);
+        Assert.IsTrue(chunks.All(chunk => chunk.UncompressedBytes <= target));
+
+        var oversized = JsonLinePageChunker.Chunk(["a-long-single-record"], 1);
+        Assert.HasCount(1, oversized);
+        CollectionAssert.AreEqual(new[] { "a-long-single-record" }, oversized[0].Lines);
+        Assert.IsGreaterThan(1, oversized[0].UncompressedBytes);
     }
 
     [TestMethod]
@@ -242,11 +316,16 @@ public sealed class BackupResumeTests
                   "backup":{
                     "managedIdentityClientId":"00000000-0000-0000-0000-000000000001",
                     "workingDirectory":"/mnt/cosmos-ltr",
+                    "noSqlChangeFeedMode":"AllVersionsAndDeletes",
                     "resume":{
                       "enabled":true,
                       "stateDirectory":".resume/backups",
                       "transferBlockSizeMiB":64,
-                      "leaseDurationSeconds":45
+                      "leaseDurationSeconds":45,
+                      "noSqlPageSize":250,
+                      "noSqlMaxPageBytesMiB":32,
+                      "gremlinPageSize":300,
+                      "gremlinMaxPageBytesMiB":48
                     }
                   },
                   "restore":{
@@ -258,7 +337,8 @@ public sealed class BackupResumeTests
                       "enabled":true,
                       "stateDirectory":".resume/restore",
                       "transferBlockSizeMiB":16,
-                      "leaseDurationSeconds":30
+                      "leaseDurationSeconds":30,
+                      "writeConcurrency":8
                     },
                     "source":{
                       "blobEndpoint":"https://archive.blob.core.chinacloudapi.cn/",
@@ -279,9 +359,18 @@ public sealed class BackupResumeTests
             Assert.IsTrue(config.Backup!.Resume!.Enabled);
             Assert.AreEqual(64, config.Backup.Resume.TransferBlockSizeMiB);
             Assert.AreEqual(45, config.Backup.Resume.LeaseDurationSeconds);
+            Assert.AreEqual(250, config.Backup.Resume.NoSqlPageSize);
+            Assert.AreEqual(32, config.Backup.Resume.NoSqlMaxPageBytesMiB);
+            Assert.AreEqual(300, config.Backup.Resume.GremlinPageSize);
+            Assert.AreEqual(48, config.Backup.Resume.GremlinMaxPageBytesMiB);
+            Assert.AreEqual(
+                NoSqlChangeFeedMode.AllVersionsAndDeletes,
+                config.Backup.NoSqlChangeFeedMode);
             var restore = RestoreConfiguration.Load(path);
             Assert.AreEqual(RestoreWriteMode.CreateOnly, restore.WriteMode);
             Assert.AreEqual(16, restore.Resume!.TransferBlockSizeMiB);
+            Assert.AreEqual(16 * 1024 * 1024, restore.Resume.TransferBlockSizeBytes);
+            Assert.AreEqual(8, restore.Resume.WriteConcurrency);
             Assert.AreEqual(".resume/restore", restore.Resume.StateDirectory);
         }
         finally
@@ -299,6 +388,28 @@ public sealed class BackupResumeTests
         Assert.Throws<ArgumentException>(() => excessiveBlock.Validate("Backup"));
         var invalidLease = new LtrResumeSettings(LeaseDurationSeconds: 61);
         Assert.Throws<ArgumentException>(() => invalidLease.Validate("Backup"));
+        var invalidPageSize = new LtrResumeSettings(NoSqlPageSize: 1_001);
+        Assert.Throws<ArgumentException>(() => invalidPageSize.Validate("Backup"));
+        var invalidPageBytes = new LtrResumeSettings(NoSqlMaxPageBytesMiB: 1_025);
+        Assert.Throws<ArgumentException>(() => invalidPageBytes.Validate("Backup"));
+        var invalidGremlinPageSize = new LtrResumeSettings(GremlinPageSize: 1_001);
+        Assert.Throws<ArgumentException>(() => invalidGremlinPageSize.Validate("Backup"));
+        var invalidGremlinPageBytes =
+            new LtrResumeSettings(GremlinMaxPageBytesMiB: 1_025);
+        Assert.Throws<ArgumentException>(
+            () => invalidGremlinPageBytes.Validate("Backup"));
+        var invalidWriteConcurrency = new LtrResumeSettings(WriteConcurrency: 65);
+        Assert.Throws<ArgumentException>(
+            () => invalidWriteConcurrency.Validate("Restore"));
+        var defaults = new LtrResumeSettings();
+        Assert.AreEqual(500, defaults.NoSqlPageSize);
+        Assert.AreEqual(64, defaults.NoSqlMaxPageBytesMiB);
+        Assert.AreEqual(500, defaults.GremlinPageSize);
+        Assert.AreEqual(64, defaults.GremlinMaxPageBytesMiB);
+        Assert.AreEqual(4, defaults.WriteConcurrency);
+        Assert.AreEqual(
+            NoSqlChangeFeedMode.LatestVersion,
+            new LtrBackupSettings().NoSqlChangeFeedMode);
     }
 
     private static BackupOperationDescriptor Descriptor() =>
@@ -314,7 +425,8 @@ public sealed class BackupResumeTests
             ["items"],
             new Uri("https://archive.blob.core.chinacloudapi.cn/"),
             "backups",
-            "AzureChinaCloud");
+            "AzureChinaCloud",
+            "NoSql|pageSize=500|maxPageBytes=67108864");
 
     private static LtrResumeSettings Resume() => new(
         Enabled: true,

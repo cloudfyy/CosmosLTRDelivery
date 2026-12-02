@@ -89,10 +89,17 @@ public sealed class RestorePlanBuilder(
         var targetValidated = canReadTarget &&
             findings.Skip(targetFindingsStart).All(finding => finding.Severity != "Error");
 
-        findings.Add(new RestoreFinding("Warning", "NotPointInTimeRestore",
-            api == LtrApi.NoSql
-                ? "LatestVersion Change Feed does not capture deletes. Replay represents the exported dataset, not an exact point-in-time snapshot."
-                : "Schema-v2 paged vertex/edge export is not a transactional graph snapshot."));
+        var allVersionsDeletesSealed = api == LtrApi.NoSql &&
+            recoverySet.Manifest.Containers.All(container =>
+                container.ChangeFeedSealed &&
+                container.ChangeFeedMode == "AllVersionsAndDeletes");
+        findings.Add(allVersionsDeletesSealed
+            ? new RestoreFinding("Warning", "NonAtomicSnapshot",
+                "All Versions and Deletes captures create, replace, and delete events. Each Feed Range is sealed, but the recovery set is not an account-wide transactional snapshot.")
+            : new RestoreFinding("Warning", "NotPointInTimeRestore",
+                api == LtrApi.NoSql
+                    ? "LatestVersion Change Feed does not capture deletes. Replay represents the exported dataset, not an exact point-in-time snapshot."
+                    : "Schema-v2 paged vertex/edge export is not a transactional graph snapshot."));
         if (configuration.WriteMode == RestoreWriteMode.Upsert)
         {
             findings.Add(new RestoreFinding("Warning", "OverwriteExplicitlyRequested",

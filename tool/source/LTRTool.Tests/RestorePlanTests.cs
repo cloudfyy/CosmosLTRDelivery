@@ -41,6 +41,125 @@ public sealed class RestorePlanTests
     }
 
     [TestMethod]
+    public async Task AllVersionsAndDeletesPlanReplaysDeleteIdentity()
+    {
+        using var fixture = PlanFixture.NoSql(
+            [
+                """{"id":"a","pk":"one","value":1}""",
+                """{"id":"b","pk":"two","value":1}"""
+            ],
+            [
+                """{"current":{"id":"a","pk":"one","value":2},"metadata":{"operationType":"replace","lsn":11}}""",
+                """{"metadata":{"operationType":"delete","lsn":12,"id":"b","partitionKey":{"pk":"two"}}}""",
+                """{"current":{"id":"c","pk":"three","value":1},"metadata":{"operationType":"create","lsn":13}}"""
+            ]);
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            Containers =
+            [
+                fixture.Manifest.Containers[0] with
+                {
+                    ChangeFeedMode = "AllVersionsAndDeletes",
+                    ChangeFeedSealed = true
+                }
+            ]
+        });
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.AreEqual(2L, plan.Resources.Single().BaseRecords);
+        Assert.AreEqual(3L, plan.Resources.Single().DeltaRecords);
+        Assert.AreEqual(2L, plan.Resources.Single().ExpectedDocuments);
+        Assert.IsFalse(plan.Findings.Any(finding =>
+            finding.Code == "NotPointInTimeRestore"));
+        Assert.IsTrue(plan.Findings.Any(finding =>
+            finding.Code == "NonAtomicSnapshot"));
+    }
+
+    [TestMethod]
+    public async Task AllVersionsAndDeletesPlanUsesHierarchicalDeleteKeys()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","tenant":"one","user":"two"}"""],
+            [
+                """{"metadata":{"operationType":"delete","lsn":12,"id":"a","partitionKey":{"tenant":"one","user":"two"}}}"""
+            ],
+            ["/tenant", "/user"]);
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            Containers =
+            [
+                fixture.Manifest.Containers[0] with
+                {
+                    ChangeFeedMode = "AllVersionsAndDeletes",
+                    ChangeFeedSealed = true
+                }
+            ]
+        });
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.AreEqual(0L, plan.Resources.Single().ExpectedDocuments);
+    }
+
+    [TestMethod]
+    public async Task MalformedAllVersionsAndDeletesEventBlocksRestorePlanning()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one"}"""],
+            ["""{"metadata":{"operationType":"delete","lsn":12,"partitionKey":{"pk":"one"}}}"""]);
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            Containers =
+            [
+                fixture.Manifest.Containers[0] with
+                {
+                    ChangeFeedMode = "AllVersionsAndDeletes",
+                    ChangeFeedSealed = true
+                }
+            ]
+        });
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.IsFalse(plan.SourceValidated);
+        Assert.IsTrue(plan.Findings.Any(finding =>
+            finding.Code == "SourceNotRecoverable" &&
+            finding.Message.Contains("metadata.id", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task AllVersionsAndDeletesTtlDeleteRequiresRestorePolicy()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one","ttl":60}"""],
+            [
+                """{"metadata":{"operationType":"delete","lsn":12,"timeToLiveExpired":true,"id":"a","partitionKey":{"pk":"one"}}}"""
+            ]);
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            Containers =
+            [
+                fixture.Manifest.Containers[0] with
+                {
+                    ChangeFeedMode = "AllVersionsAndDeletes",
+                    ChangeFeedSealed = true
+                }
+            ]
+        });
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        Assert.AreEqual(0L, plan.Resources.Single().ExpectedDocuments);
+        Assert.IsTrue(plan.Findings.Any(finding =>
+            finding.Code == "TtlPolicyRequired"));
+    }
+
+    [TestMethod]
     public async Task HierarchicalKeysDistinguishMissingAndNullComponents()
     {
         using var fixture = PlanFixture.NoSql(

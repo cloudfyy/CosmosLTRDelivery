@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text;
+using CosmosLab.Common;
 using Serilog;
 
 namespace CosmosLab.LTRTool.Tests;
@@ -136,6 +138,60 @@ public sealed class GremlinRecoveryFormatTests
                 return document.RootElement.GetProperty("schemaVersion").GetInt32() ==
                     RecoverySetSchema.CurrentVersion;
             }));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task PagedExporterSplitsAQueryResponseAtConfiguredByteTarget()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(), $"gremlin-byte-page-tests-{Guid.NewGuid():N}");
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var rows = new[]
+        {
+            RawVertex("v1", "person", "p1"),
+            RawVertex("v2", "person", "p2"),
+            RawVertex("v3", "person", "p3")
+        };
+        var normalized = rows.Select(row =>
+            GremlinRecoveryFormat.NormalizeVertex(row, "pk")).ToArray();
+        var maxBytes = normalized.Max(line =>
+            Encoding.UTF8.GetByteCount(line + Environment.NewLine));
+        var exporter = new GremlinPagedExporter(
+            new GremlinQueryExecutor(
+                new RequestChargeThrottle(10_000), logger),
+            logger,
+            new LtrResumeSettings(
+                GremlinPageSize: 2,
+                GremlinMaxPageBytesMiB: 1));
+        var offsets = new List<int>();
+        try
+        {
+            var result = await exporter.ExportAsync(
+                "db",
+                "graph",
+                "vertices",
+                root,
+                (skip, count) =>
+                {
+                    offsets.Add(skip);
+                    return Task.FromResult(new GremlinQueryPage(
+                        rows.Skip(skip).Take(count).ToArray(), 0.5));
+                },
+                row => GremlinRecoveryFormat.NormalizeVertex(row, "pk"),
+                maxUncompressedBytes: maxBytes);
+
+            CollectionAssert.AreEqual(new[] { 0, 2 }, offsets);
+            Assert.HasCount(3, result.Files);
+            Assert.AreEqual(3L, result.ItemCount);
+            Assert.IsTrue(result.Files.All(file => file.ItemCount == 1));
         }
         finally
         {

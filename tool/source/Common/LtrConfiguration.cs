@@ -20,11 +20,22 @@ public sealed record LtrStorageSettings(
     string[]? Containers = null,
     string? ReplicaBlobEndpoint = null);
 
+public enum NoSqlChangeFeedMode
+{
+    LatestVersion,
+    AllVersionsAndDeletes
+}
+
 public sealed record LtrResumeSettings(
     bool Enabled = true,
     string StateDirectory = ".ltr-resume",
     int TransferBlockSizeMiB = 32,
-    int LeaseDurationSeconds = 60)
+    int LeaseDurationSeconds = 60,
+    int NoSqlPageSize = 500,
+    int NoSqlMaxPageBytesMiB = 64,
+    int GremlinPageSize = 500,
+    int GremlinMaxPageBytesMiB = 64,
+    int WriteConcurrency = 4)
 {
     public void Validate(string scope)
     {
@@ -47,7 +58,42 @@ public sealed record LtrResumeSettings(
             throw new ArgumentException(
                 $"{scope} resume leaseDurationSeconds must be from 15 to 60.");
         }
+        if (NoSqlPageSize is < 1 or > 1_000)
+        {
+            throw new ArgumentException(
+                $"{scope} resume noSqlPageSize must be from 1 to 1000.");
+        }
+        if (NoSqlMaxPageBytesMiB is < 1 or > 1_024)
+        {
+            throw new ArgumentException(
+                $"{scope} resume noSqlMaxPageBytesMiB must be from 1 to 1024.");
+        }
+        if (GremlinPageSize is < 1 or > 1_000)
+        {
+            throw new ArgumentException(
+                $"{scope} resume gremlinPageSize must be from 1 to 1000.");
+        }
+        if (GremlinMaxPageBytesMiB is < 1 or > 1_024)
+        {
+            throw new ArgumentException(
+                $"{scope} resume gremlinMaxPageBytesMiB must be from 1 to 1024.");
+        }
+        if (WriteConcurrency is < 1 or > 64)
+        {
+            throw new ArgumentException(
+                $"{scope} resume writeConcurrency must be from 1 to 64.");
+        }
     }
+
+    [JsonIgnore]
+    public int TransferBlockSizeBytes =>
+        checked(TransferBlockSizeMiB * 1024 * 1024);
+
+    [JsonIgnore]
+    public long NoSqlMaxPageBytes => checked(NoSqlMaxPageBytesMiB * 1024L * 1024);
+
+    [JsonIgnore]
+    public long GremlinMaxPageBytes => checked(GremlinMaxPageBytesMiB * 1024L * 1024);
 }
 
 public sealed record LtrBackupSettings(
@@ -56,7 +102,8 @@ public sealed record LtrBackupSettings(
     string? NoSqlContainer = null,
     string? GremlinContainer = null,
     string? WorkingDirectory = null,
-    LtrResumeSettings? Resume = null);
+    LtrResumeSettings? Resume = null,
+    NoSqlChangeFeedMode NoSqlChangeFeedMode = NoSqlChangeFeedMode.LatestVersion);
 
 public sealed record LtrRestoreSettings(
     RestoreSourceSettings Source,
@@ -92,6 +139,7 @@ public sealed record LtrConfiguration(
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
                 Converters =
                 {
+                    new JsonStringEnumConverter<NoSqlChangeFeedMode>(allowIntegerValues: false),
                     new JsonStringEnumConverter<RestoreWriteMode>(allowIntegerValues: false)
                 }
             }) ?? throw new InvalidDataException("The LTR configuration is empty.");
@@ -161,6 +209,11 @@ public sealed record LtrConfiguration(
             {
                 throw new ArgumentException(
                     "Backup workingDirectory cannot be empty when provided.");
+            }
+            if (!Enum.IsDefined(Backup.NoSqlChangeFeedMode))
+            {
+                throw new ArgumentException(
+                    "Backup noSqlChangeFeedMode must be LatestVersion or AllVersionsAndDeletes.");
             }
             if (!string.IsNullOrWhiteSpace(Backup.NoSqlContainer))
             {

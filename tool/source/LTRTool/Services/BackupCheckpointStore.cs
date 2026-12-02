@@ -284,7 +284,7 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         LocalRecoveryFile file,
         CancellationToken cancellationToken = default)
     {
-        await RecordFileAndCheckpointCoreAsync(file, null, cancellationToken);
+        await RecordFilesAndCheckpointCoreAsync([file], null, cancellationToken);
     }
 
     public async Task<T?> GetCheckpointAsync<T>(
@@ -342,8 +342,22 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         T checkpoint,
         string name = "cursor",
         CancellationToken cancellationToken = default) =>
-        RecordFileAndCheckpointCoreAsync(
-            file,
+        RecordFilesAndCheckpointCoreAsync(
+            [file],
+            new CheckpointWrite(
+                scope,
+                name,
+                JsonSerializer.Serialize(checkpoint, LtrJson.Options)),
+            cancellationToken);
+
+    public Task RecordFilesAndCheckpointAsync<T>(
+        IReadOnlyList<LocalRecoveryFile> files,
+        string scope,
+        T checkpoint,
+        string name = "cursor",
+        CancellationToken cancellationToken = default) =>
+        RecordFilesAndCheckpointCoreAsync(
+            files,
             new CheckpointWrite(
                 scope,
                 name,
@@ -438,28 +452,32 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
             checkpointScope, relativePathPrefix);
     }
 
-    private async Task RecordFileAndCheckpointCoreAsync(
-        LocalRecoveryFile file,
+    private async Task RecordFilesAndCheckpointCoreAsync(
+        IReadOnlyList<LocalRecoveryFile> files,
         CheckpointWrite? checkpoint,
         CancellationToken cancellationToken)
     {
-        var expectedLocalPath = ResolvePath(file.RelativePath);
-        if (!string.Equals(
-                Path.GetFullPath(file.LocalPath),
-                expectedLocalPath,
-                OperatingSystem.IsWindows()
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal))
+        foreach (var file in files)
         {
-            throw new InvalidDataException(
-                "The checkpoint file path does not match its relative path.");
+            var expectedLocalPath = ResolvePath(file.RelativePath);
+            if (!string.Equals(
+                    Path.GetFullPath(file.LocalPath),
+                    expectedLocalPath,
+                    OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    "The checkpoint file path does not match its relative path.");
+            }
         }
         await gate.WaitAsync(cancellationToken);
         try
         {
             using var transaction = connection.BeginTransaction();
-            using (var command = connection.CreateCommand())
+            foreach (var file in files)
             {
+                using var command = connection.CreateCommand();
                 command.Transaction = transaction;
                 command.CommandText = """
                     INSERT INTO files(

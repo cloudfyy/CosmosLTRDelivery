@@ -20,11 +20,14 @@
     "managedIdentityClientId": "USER_ASSIGNED_IDENTITY_CLIENT_ID",
     "retentionMonths": 13,
     "workingDirectory": "/mnt/cosmos-ltr",
+    "noSqlChangeFeedMode": "LatestVersion",
     "resume": {
       "enabled": true,
       "stateDirectory": ".ltr-resume",
       "transferBlockSizeMiB": 32,
-      "leaseDurationSeconds": 60
+      "leaseDurationSeconds": 60,
+      "noSqlPageSize": 500,
+      "noSqlMaxPageBytesMiB": 64
     },
     "noSqlContainer": "BACKUP_CONTAINER"
   },
@@ -37,7 +40,8 @@
       "enabled": true,
       "stateDirectory": ".ltr-restore-resume",
       "transferBlockSizeMiB": 32,
-      "leaseDurationSeconds": 60
+      "leaseDurationSeconds": 60,
+      "writeConcurrency": 4
     },
     "source": {
       "blobEndpoint": "https://STORAGE_ACCOUNT.blob.core.chinacloudapi.cn/",

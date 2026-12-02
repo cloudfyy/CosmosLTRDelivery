@@ -16,7 +16,8 @@ public sealed record BackupOperationDescriptor(
     string[] Resources,
     Uri StorageBlobEndpoint,
     string StorageContainer,
-    string CloudName)
+    string CloudName,
+    string SourceCheckpointProfile)
 {
     [JsonIgnore]
     public string Fingerprint
@@ -52,6 +53,8 @@ public sealed record BackupCheckpointFile(
 public sealed record NoSqlPageCheckpoint(
     int SchemaVersion,
     string FeedRangeJson,
+    int PageSize,
+    long MaxUncompressedBytes,
     string? ContinuationToken,
     int NextPage,
     long ItemCount,
@@ -60,6 +63,9 @@ public sealed record NoSqlPageCheckpoint(
 
 public sealed record NoSqlChangeFeedCheckpoint(
     int SchemaVersion,
+    int PageSize,
+    long MaxUncompressedBytes,
+    string? ChangeFeedMode,
     string StartContinuationToken,
     string? EndContinuationToken,
     int NextPage,
@@ -69,14 +75,21 @@ public sealed record NoSqlChangeFeedCheckpoint(
 
 public sealed record NoSqlChangeFeedStartCheckpoint(
     int SchemaVersion,
+    int PageSize,
+    long MaxUncompressedBytes,
+    string? ChangeFeedMode,
     string FeedRangeJson,
     string ContinuationToken,
-    string[] InitialDocuments,
-    double RequestCharge);
+    int NextPage,
+    long ItemCount,
+    double RequestCharge,
+    bool Complete);
 
 public sealed record GremlinExportCheckpoint(
     int SchemaVersion,
     int PageSize,
+    long MaxUncompressedBytes,
+    int NextPart,
     int NextSkip,
     long ItemCount,
     double RequestCharge,

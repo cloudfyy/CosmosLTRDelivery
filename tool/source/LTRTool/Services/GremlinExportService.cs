@@ -18,12 +18,14 @@ public sealed class GremlinExportService
     public GremlinExportService(
         CosmosMetadataService metadata,
         RequestChargeThrottle throttle,
+        CosmosLab.Common.LtrResumeSettings resume,
         ILogger logger)
     {
         this.metadata = metadata;
         this.logger = logger.ForContext<GremlinExportService>();
         queryExecutor = new GremlinQueryExecutor(throttle, this.logger);
-        pagedExporter = new GremlinPagedExporter(queryExecutor, this.logger);
+        pagedExporter = new GremlinPagedExporter(
+            queryExecutor, this.logger, resume);
     }
 
     public async Task<AccountExportResult> ExportAsync(

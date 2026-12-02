@@ -29,7 +29,7 @@ try
             using var restoreTarget = new RestoreTargetReader(
                 restoreCloud, restoreCredential, restoreConfiguration.MaxRuPerSecond, restoreLogger);
             var restoreSource = new BlobRecoverySetSource(
-                restoreConfiguration.Source, restoreCredential);
+                restoreConfiguration.Source, restoreCredential, restoreConfiguration.Resume);
             var plan = await new RestoreApplication(
                     restoreConfiguration, restoreSource, restoreTarget, restoreLogger)
                 .RunAsync(cancellation.Token);

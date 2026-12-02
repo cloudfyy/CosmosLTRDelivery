@@ -88,8 +88,10 @@ public sealed class RestoreDataInspector : IDisposable
                 }
                 var positions = recoverySet.Manifest.ChangeFeedPositions.Where(position =>
                     position.Database == container.Database && position.Container == container.Container).ToArray();
+                var changeFeedModeValid = container.ChangeFeedMode is
+                    "LatestVersion" or "AllVersionsAndDeletes";
                 if (container.ChangeFeedSealed
-                        ? container.ChangeFeedMode != "LatestVersion" || positions.Length != delta.Length
+                        ? !changeFeedModeValid || positions.Length != delta.Length
                         : delta.Length != 0 || positions.Length != 0)
                 {
                     throw new InvalidDataException("NoSQL Change Feed files and sealing metadata disagree.");
@@ -99,6 +101,21 @@ public sealed class RestoreDataInspector : IDisposable
                     var isDelta = file.Path.StartsWith(deltaPrefix, StringComparison.Ordinal);
                     var count = await ScanAsync(recoverySet, file, item =>
                     {
+                        if (isDelta &&
+                            container.ChangeFeedMode == "AllVersionsAndDeletes")
+                        {
+                            var change = NoSqlChangeFeedEvent.Parse(item);
+                            if (change.OperationType == NoSqlChangeFeedOperation.Delete)
+                            {
+                                var deleteKey = ReadChangeFeedDeleteKey(
+                                    paths, change.PartitionKey!.Value);
+                                Delete(
+                                    container.Container, "item", deleteKey, change.Id!);
+                                expiringTtl |= change.IsTimeToLiveExpired;
+                                return;
+                            }
+                            item = change.Current!.Value;
+                        }
                         var id = RequiredString(item, "id");
                         var key = JsonSerializer.Serialize(paths.Select(path =>
                             ScalarKey(ReadPath(item, path))).ToArray());
@@ -303,6 +320,19 @@ public sealed class RestoreDataInspector : IDisposable
         command.Parameters.AddWithValue("$id", id);
         command.Parameters.AddWithValue("$label", label);
         return command.ExecuteNonQuery() == 1;
+    }
+
+    private void Delete(string resource, string kind, string key, string id)
+    {
+        using var command = CreateCommand("""
+            DELETE FROM identities
+            WHERE resource=$resource AND kind=$kind AND partition_key=$key AND id=$id;
+            """);
+        command.Parameters.AddWithValue("$resource", resource);
+        command.Parameters.AddWithValue("$kind", kind);
+        command.Parameters.AddWithValue("$key", key);
+        command.Parameters.AddWithValue("$id", id);
+        command.ExecuteNonQuery();
     }
 
     private string ResolveVertex(string resource, string id, string? key, string? label)
@@ -517,6 +547,38 @@ public sealed class RestoreDataInspector : IDisposable
             }
         }
         return item;
+    }
+
+    private static string ReadChangeFeedDeleteKey(
+        IEnumerable<string> paths,
+        JsonElement partitionKey)
+    {
+        var values = new List<string>();
+        foreach (var path in paths)
+        {
+            var value = ReadPath(partitionKey, path);
+            if (value.ValueKind == JsonValueKind.Undefined)
+            {
+                var segments = SplitPath(path);
+                if (segments.Length == 1 &&
+                    partitionKey.TryGetProperty(segments[0], out var direct))
+                {
+                    value = direct;
+                }
+                else if (segments.Length > 0 &&
+                    partitionKey.TryGetProperty(segments[^1], out var leaf))
+                {
+                    value = leaf;
+                }
+            }
+            if (value.ValueKind == JsonValueKind.Undefined)
+            {
+                throw new InvalidDataException(
+                    $"Delete metadata omitted partition-key path '{path}'.");
+            }
+            values.Add(ScalarKey(value));
+        }
+        return JsonSerializer.Serialize(values);
     }
 
     private static string[] SplitPath(string path)
