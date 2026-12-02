@@ -260,6 +260,7 @@ The identity requires:
 | Gremlin account | Custom Gremlin key reader (`databaseAccounts/listKeys/action`) | Gremlin API has no native Microsoft Entra data-plane authentication. |
 | Gremlin account | Custom Cosmos LTR Gremlin metadata reader | Read account/database/graph and throughput metadata through ARM. |
 | Backup Blob container | `Storage Blob Data Contributor` | Upload, verify, mark complete, reuse, and delete expired Recovery Sets. |
+| Audit log Blob container | `Storage Blob Data Contributor` | Create, append to, and seal per-run audit JSONL blobs. |
 
 The custom metadata roles use `read` operations only. They must not be replaced with
 Cosmos data-writer roles for this use case.
@@ -275,7 +276,8 @@ Run:
   -CosmosAccountName '<cosmos-account>' `
   -DatabaseName '<database>' `
   -StorageAccountName '<storage-account>' `
-  -StorageContainerName '<backup-container>'
+  -StorageContainerName '<backup-container>' `
+  -AuditLogContainerName '<audit-log-container>'
 ```
 
 For Gremlin:
@@ -288,7 +290,8 @@ For Gremlin:
   -Api Gremlin `
   -CosmosAccountName '<gremlin-account>' `
   -StorageAccountName '<storage-account>' `
-  -StorageContainerName '<backup-container>'
+  -StorageContainerName '<backup-container>' `
+  -AuditLogContainerName '<audit-log-container>'
 ```
 
 Use the managed identity's **principal/object ID**, not its client ID, for RBAC.
@@ -368,6 +371,16 @@ NoSQL minimum:
     "blobEndpoint": "https://storage.blob.core.chinacloudapi.cn/",
     "containers": ["ltr-backups"],
     "replicaBlobEndpoint": null
+  },
+  "logging": {
+    "localEnabled": true,
+    "localDirectory": ".ltr-logs",
+    "localRetentionDays": 30,
+    "blobEnabled": true,
+    "blobContainer": "ltr-audit-logs",
+    "blobPrefix": "cosmos-ltr/audit",
+    "blobFlushIntervalSeconds": 5,
+    "blobBatchSize": 256
   },
   "backup": {
     "managedIdentityClientId": "00000000-0000-0000-0000-000000000000",
@@ -510,6 +523,62 @@ Do not put keys, Storage SAS tokens, or connection strings in the configuration.
 The tool uses Microsoft Entra managed identity. Gremlin obtains the account key
 through ARM `listKeys` at runtime and keeps it in process memory.
 
+### 7.2 Local and Blob audit logs
+
+Audit logging is enabled independently from the `backup`/`restore` operation:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `logging.localEnabled` | `true` | Write one JSONL file for every tool run below the selected working directory. |
+| `logging.localDirectory` | `.ltr-logs` | Safe path relative to backup/restore `workingDirectory`. |
+| `logging.localRetentionDays` | `30` | Delete only old matching `ltr-*.jsonl` files from that local directory at startup. |
+| `logging.blobEnabled` | `false` | Enable audit upload. The supplied examples enable it; existing configurations without `logging` remain compatible with local-only audit files. |
+| `logging.blobContainer` | none | Required pre-created dedicated Blob container when Blob logging is enabled. Keep it separate from Recovery Set data. |
+| `logging.blobPrefix` | `cosmos-ltr/audit` | Safe relative prefix for audit blobs. |
+| `logging.blobFlushIntervalSeconds` | `5` | Maximum normal idle interval before queued audit events are appended. |
+| `logging.blobBatchSize` | `256` | Maximum events per Append Blob batch. |
+
+The default minimum log level is `Verbose` ("detailed") for direct commands and
+the Automation Runbook. Override it with `--log-level`, the
+`COSMOS_LTR_LOG_LEVEL` environment variable, the Runbook `LogLevel` parameter,
+or `Start-CosmosBackup.ps1 -LogLevel`.
+
+Local files use:
+
+```text
+<workingDirectory>/.ltr-logs/ltr-<operation>-<UTC timestamp>-<runId>.jsonl
+```
+
+Blob files use:
+
+```text
+cosmos-ltr/audit/<cloud>/<yyyy>/<MM>/<dd>/<operation>/
+  ltr-<operation>-<UTC timestamp>-<runId>.jsonl
+```
+
+Each line is a self-contained compact JSON event. The event contains timestamps,
+levels, operation/run IDs, stages, resource names, counts, hashes, request
+charges, and exception details; source item/edge payloads, managed identity
+tokens, account keys, SAS tokens, and connection strings are not intentionally
+written. Treat local logs and the audit container as restricted operational
+records.
+
+Blob batches are appended with an expected append-position condition to avoid
+duplicate blocks after an ambiguous response. At normal process exit, LTRTool
+flushes all queued events and seals the Append Blob so it cannot be appended to
+again. A local-file, Blob upload, or seal failure is surfaced as exit code `1`;
+it is not downgraded to a success-shaped audit fallback. A hard VM/process
+termination can still interrupt the final remote flush, so retain the local
+audit file and monitor failed Automation jobs. Configure the audit container's
+Blob lifecycle/immutability policy separately according to the compliance
+retention requirement.
+
+The Hybrid Worker identity requires `Storage Blob Data Contributor` only on the
+configured audit container. The restore managed identity needs the same data
+action at that container scope. Use a private endpoint and keep public network
+access disabled.
+
+
 ## 8. Install on the Linux Hybrid Worker
 
 Compile the source in the recipient environment first. Then transfer the approved
@@ -617,6 +686,7 @@ Example for a NoSQL-only deployment:
   -DotNetPath '/usr/bin/dotnet' `
   -ApplicationPath '/opt/cosmos-ltr/publish/LTRTool/LTRTool.dll' `
   -ReplicaRequired $false `
+  -LogLevel Verbose `
   -Wait `
   -Confirm:$false
 ```
@@ -735,7 +805,7 @@ parameters should include:
 - Managed identity client ID.
 - `ReplicaRequired`.
 - `ConfigurationPath`, `DotNetPath`, and `ApplicationPath`.
-- RU limit, parallelism, timeout, and retention.
+- RU limit, parallelism, timeout, retention, and log level.
 
 Recommended initial RU limits are conservative. Increase only after confirming the
 source production workload is not affected.
@@ -852,7 +922,8 @@ Cosmos `DeleteItem` replay, remain blocked until restore `Apply` is implemented.
 | `dotnet host was not found` | Pass the worker's real `DotNetPath`. |
 | `LTRTool application was not found` | Pass the real `ApplicationPath` and verify the file exists. |
 | 403 from Cosmos `offers` or throughput reads | Assign the custom metadata-reader role to the Hybrid Worker identity. |
-| 403 from Blob | Assign `Storage Blob Data Contributor` at the backup container scope. |
+| 403 from Blob | Assign `Storage Blob Data Contributor` at the relevant backup and audit-container scopes. |
+| `Audit logging flush failed` | Restore audit-container access/network connectivity; review the retained local `.ltr-logs` JSONL file and rerun. |
 | Gremlin 401/403 | Verify `listKeys/action` on the Gremlin account and private Gremlin DNS. |
 | Secondary DNS failure | Set `ReplicaRequired=false`, or repair the RAGRS `blob_secondary` private endpoint/DNS. |
 | 429s or slow export | Lower `MaxRuPerSecond` and `Parallelism`; confirm `Retry-After` is not missing. |
@@ -945,8 +1016,9 @@ warnings/errors, and `dataWritten: false`.
 - Exit `130`: cancelled; the staging cache is retained.
 
 Structured Serilog events include `restoreId`, stage, file progress, counts, and
-failure reasons. They go to the existing console sink, not a local log file or
-Blob. The JSON plan is a local audit report, not a runtime-log sink.
+failure reasons. They are emitted to the console, the configured local audit
+JSONL file, and the configured Blob audit container. The JSON plan remains a
+restore decision report, not a runtime-log sink.
 
 ### 17.4 Format limits and next phase
 

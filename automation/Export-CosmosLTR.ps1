@@ -36,7 +36,12 @@ param(
     [int] $ChangeFeedCatchUpSeconds = 300,
     [ValidateRange(1, 100)]
     [int] $SampleQueryCount = 3,
+
     [bool] $ReplicaRequired = $true,
+
+    [ValidateSet('Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal')]
+    [string] $LogLevel = 'Verbose',
+
     [ValidateNotNullOrEmpty()]
     [string] $ConfigurationPath = '/opt/cosmos-ltr/config.json',
 
@@ -77,6 +82,7 @@ $invokeParameters = @{
     ChangeFeedCatchUpSeconds = $ChangeFeedCatchUpSeconds
     SampleQueryCount = $SampleQueryCount
     ReplicaRequired = $ReplicaRequired
+    LogLevel = $LogLevel
     ConfigurationPath = $ConfigurationPath
     DotNetPath = $DotNetPath
     ApplicationPath = $ApplicationPath

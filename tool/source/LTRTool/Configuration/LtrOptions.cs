@@ -101,7 +101,7 @@ public sealed record LtrOptions(
             ParseInt(values, "--sample-query-count", "COSMOS_LTR_SAMPLE_QUERY_COUNT", 3, 1, 100),
             ParseBool(values, "--replica-required", "COSMOS_LTR_REPLICA_REQUIRED", true),
             false,
-            Resolve(values, "--log-level", "COSMOS_LTR_LOG_LEVEL", "Information"));
+            Resolve(values, "--log-level", "COSMOS_LTR_LOG_LEVEL", "Verbose"));
 
         if (values.Count != 0)
         {
@@ -174,7 +174,7 @@ LTRTool export|inventory
   [--change-feed-catch-up-seconds 0..3600]
   [--sample-query-count 1..100]
   [--replica-required true|false]
-  [--working-directory DIR] [--log-level Information]
+  [--working-directory DIR] [--log-level Verbose]
 
 Environment equivalents use COSMOS_LTR_* names, for example:
 COSMOS_LTR_ACCOUNT_NAME, COSMOS_LTR_SUBSCRIPTION_ID,

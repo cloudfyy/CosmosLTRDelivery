@@ -41,6 +41,16 @@ try {
             return $arguments[$index + 1]
         }
 
+        function Get-CapturedLogLevel {
+            $arguments = Get-Content -LiteralPath (Join-Path $TestDrive 'arguments.json') -Raw |
+                ConvertFrom-Json
+            $index = [Array]::IndexOf([string[]] $arguments, '--log-level')
+            if ($index -lt 0) {
+                throw 'The worker did not pass a log level to LTRTool.'
+            }
+            return $arguments[$index + 1]
+        }
+
         BeforeEach {
             $script:originalWorkingDirectory = [Environment]::GetEnvironmentVariable(
                 'COSMOS_LTR_WORKING_DIRECTORY')
@@ -154,6 +164,16 @@ try {
             & $runbookPath @workerArguments | Out-Null
 
             Get-CapturedWorkingDirectory | Should Be '/var/tmp/cosmos-ltr'
+        }
+
+        It 'uses detailed logging by default and forwards an explicit override' {
+            Write-TestConfiguration
+
+            & $runbookPath @workerArguments | Out-Null
+            Get-CapturedLogLevel | Should Be 'Verbose'
+
+            & $runbookPath @workerArguments -LogLevel Warning | Out-Null
+            Get-CapturedLogLevel | Should Be 'Warning'
         }
     }
 }

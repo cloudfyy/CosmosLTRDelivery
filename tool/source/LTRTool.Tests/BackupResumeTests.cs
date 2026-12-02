@@ -460,6 +460,16 @@ public sealed class BackupResumeTests
                     "blobEndpoint":"https://archive.blob.core.chinacloudapi.cn/",
                     "containers":["backups"]
                   },
+                  "logging":{
+                    "localEnabled":true,
+                    "localDirectory":".audit/local",
+                    "localRetentionDays":45,
+                    "blobEnabled":true,
+                    "blobContainer":"audit",
+                    "blobPrefix":"cosmos-ltr/audit",
+                    "blobFlushIntervalSeconds":10,
+                    "blobBatchSize":128
+                  },
                   "backup":{
                     "managedIdentityClientId":"00000000-0000-0000-0000-000000000001",
                     "workingDirectory":"/mnt/cosmos-ltr",
@@ -504,6 +514,13 @@ public sealed class BackupResumeTests
                 """);
 
             var config = LtrConfiguration.Load(path);
+            Assert.IsTrue(config.Logging!.LocalEnabled);
+            Assert.AreEqual(".audit/local", config.Logging.LocalDirectory);
+            Assert.AreEqual(45, config.Logging.LocalRetentionDays);
+            Assert.IsTrue(config.Logging.BlobEnabled);
+            Assert.AreEqual("audit", config.Logging.BlobContainer);
+            Assert.AreEqual(10, config.Logging.BlobFlushIntervalSeconds);
+            Assert.AreEqual(128, config.Logging.BlobBatchSize);
             Assert.IsTrue(config.Backup!.Resume!.Enabled);
             Assert.AreEqual(64, config.Backup.Resume.TransferBlockSizeMiB);
             Assert.AreEqual(45, config.Backup.Resume.LeaseDurationSeconds);

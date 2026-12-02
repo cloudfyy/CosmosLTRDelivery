@@ -20,6 +20,64 @@ public sealed record LtrStorageSettings(
     string[]? Containers = null,
     string? ReplicaBlobEndpoint = null);
 
+public sealed record LtrLoggingSettings(
+    bool LocalEnabled = true,
+    string LocalDirectory = ".ltr-logs",
+    int LocalRetentionDays = 30,
+    bool BlobEnabled = false,
+    string? BlobContainer = null,
+    string BlobPrefix = "cosmos-ltr/audit",
+    int BlobFlushIntervalSeconds = 5,
+    int BlobBatchSize = 256)
+{
+    public void Validate()
+    {
+        if (string.IsNullOrWhiteSpace(LocalDirectory) ||
+            Path.IsPathRooted(LocalDirectory) ||
+            LocalDirectory.Split(['/', '\\'], StringSplitOptions.None)
+                .Any(segment => segment is "" or "." or "..") ||
+            LocalDirectory.Contains(':', StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "Logging localDirectory must be a safe relative path.");
+        }
+        if (LocalRetentionDays is < 1 or > 3_650)
+        {
+            throw new ArgumentException(
+                "Logging localRetentionDays must be from 1 to 3650.");
+        }
+        if (BlobEnabled)
+        {
+            if (string.IsNullOrWhiteSpace(BlobContainer))
+            {
+                throw new ArgumentException(
+                    "Logging blobContainer is required when Blob audit logging is enabled.");
+            }
+            LabConfiguration.ValidateBlobContainerName(BlobContainer);
+        }
+        if (string.IsNullOrWhiteSpace(BlobPrefix) ||
+            BlobPrefix.StartsWith('/') ||
+            BlobPrefix.StartsWith('\\') ||
+            BlobPrefix.Contains('\\') ||
+            BlobPrefix.Split('/', StringSplitOptions.None)
+                .Any(segment => segment is "" or "." or ".."))
+        {
+            throw new ArgumentException(
+                "Logging blobPrefix must be a safe relative Blob prefix.");
+        }
+        if (BlobFlushIntervalSeconds is < 1 or > 60)
+        {
+            throw new ArgumentException(
+                "Logging blobFlushIntervalSeconds must be from 1 to 60.");
+        }
+        if (BlobBatchSize is < 1 or > 1_000)
+        {
+            throw new ArgumentException(
+                "Logging blobBatchSize must be from 1 to 1000.");
+        }
+    }
+}
+
 public enum NoSqlChangeFeedMode
 {
     LatestVersion,
@@ -127,7 +185,8 @@ public sealed record LtrConfiguration(
     LtrGremlinSettings? Gremlin = null,
     LtrBackupSettings? Backup = null,
     string? PrivateEndpointSubnet = null,
-    LtrRestoreSettings? Restore = null)
+    LtrRestoreSettings? Restore = null,
+    LtrLoggingSettings? Logging = null)
 {
     public static LtrConfiguration Load(string path)
     {
@@ -169,6 +228,7 @@ public sealed record LtrConfiguration(
         {
             ValidateNames(Storage.Containers, 1, 25, "backup storage containers");
         }
+        Logging?.Validate();
 
         if (NoSql is not null)
         {

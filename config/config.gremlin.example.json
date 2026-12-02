@@ -16,6 +16,16 @@
     ],
     "replicaBlobEndpoint": null
   },
+  "logging": {
+    "localEnabled": true,
+    "localDirectory": ".ltr-logs",
+    "localRetentionDays": 30,
+    "blobEnabled": true,
+    "blobContainer": "AUDIT_LOG_CONTAINER",
+    "blobPrefix": "cosmos-ltr/audit",
+    "blobFlushIntervalSeconds": 5,
+    "blobBatchSize": 256
+  },
   "backup": {
     "managedIdentityClientId": "USER_ASSIGNED_IDENTITY_CLIENT_ID",
     "retentionMonths": 13,

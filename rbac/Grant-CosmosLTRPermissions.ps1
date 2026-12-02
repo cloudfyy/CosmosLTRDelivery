@@ -23,7 +23,9 @@ param(
     [string] $StorageAccountName,
 
     [Parameter(Mandatory)]
-    [string] $StorageContainerName
+    [string] $StorageContainerName,
+
+    [string] $AuditLogContainerName
 )
 
 $ErrorActionPreference = 'Stop'
@@ -137,10 +139,19 @@ $null = Invoke-AzJson @(
 $resourceGroupId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName"
 $accountId = "$resourceGroupId/providers/Microsoft.DocumentDB/databaseAccounts/$CosmosAccountName"
 $containerId = "$resourceGroupId/providers/Microsoft.Storage/storageAccounts/$StorageAccountName/blobServices/default/containers/$StorageContainerName"
+$auditContainerId = if ([string]::IsNullOrWhiteSpace($AuditLogContainerName)) {
+    $null
+} else {
+    "$resourceGroupId/providers/Microsoft.Storage/storageAccounts/$StorageAccountName/blobServices/default/containers/$AuditLogContainerName"
+}
 
 $storageRoleId = '/subscriptions/{0}/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe' -f
     $SubscriptionId
 Add-RoleAssignment -Role $storageRoleId -Scope $containerId
+if ($null -ne $auditContainerId -and
+    -not $auditContainerId.Equals($containerId, [StringComparison]::OrdinalIgnoreCase)) {
+    Add-RoleAssignment -Role $storageRoleId -Scope $auditContainerId
+}
 
 $metadataActions = if ($Api -eq 'NoSql') {
     @(
@@ -209,6 +220,7 @@ if ($Api -eq 'NoSql') {
     PrincipalId = $PrincipalId
     CosmosAccount = $CosmosAccountName
     StorageContainer = $containerId
+    AuditLogContainer = $auditContainerId
     MetadataRole = $metadataRole.Name
     StorageRole = 'Storage Blob Data Contributor'
     DataAccessRole = if ($Api -eq 'NoSql') {

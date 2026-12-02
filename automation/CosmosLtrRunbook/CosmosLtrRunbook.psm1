@@ -64,6 +64,8 @@ function Invoke-CosmosLtrExport {
         [ValidateRange(1, 100)]
         [int] $SampleQueryCount = 3,
         [bool] $ReplicaRequired = $true,
+        [ValidateSet('Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal')]
+        [string] $LogLevel = 'Verbose',
         [ValidateNotNullOrEmpty()]
         [string] $ConfigurationPath = '/opt/cosmos-ltr/config.json',
         [ValidateNotNullOrEmpty()]
@@ -124,6 +126,7 @@ function Invoke-CosmosLtrExport {
         '--change-feed-catch-up-seconds', $ChangeFeedCatchUpSeconds.ToString([Globalization.CultureInfo]::InvariantCulture),
         '--sample-query-count', $SampleQueryCount.ToString([Globalization.CultureInfo]::InvariantCulture),
         '--replica-required', $ReplicaRequired.ToString([Globalization.CultureInfo]::InvariantCulture),
+        '--log-level', $LogLevel,
         '--working-directory', $WorkingDirectory
     ))
     $pairs = @(

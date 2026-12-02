@@ -81,6 +81,9 @@ param(
 
     [bool] $ReplicaRequired = $true,
 
+    [ValidateSet('Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal')]
+    [string] $LogLevel = 'Verbose',
+
     [ValidateRange(1, 600)]
     [int] $TimeoutMinutes = 120,
 
@@ -102,6 +105,7 @@ $jobOptions = [ordered] @{
     ChangeFeedCatchUpSeconds = $ChangeFeedCatchUpSeconds
     SampleQueryCount = $SampleQueryCount
     ReplicaRequired = $ReplicaRequired
+    LogLevel = $LogLevel
     TimeoutMinutes = $TimeoutMinutes
 }
 foreach ($pair in @(

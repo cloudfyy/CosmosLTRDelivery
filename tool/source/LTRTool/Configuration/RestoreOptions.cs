@@ -23,7 +23,9 @@ public sealed record RestoreOptions(string ConfigurationPath, string LogLevel)
             throw new ArgumentException(
                 "Only --mode Plan is implemented. Restore planning never writes target data.");
         }
-        var level = values.Remove("--log-level", out var logLevel) ? logLevel : "Information";
+        var level = values.Remove("--log-level", out var logLevel)
+            ? logLevel
+            : Environment.GetEnvironmentVariable("COSMOS_LTR_LOG_LEVEL") ?? "Verbose";
         if (values.Count != 0)
         {
             throw new ArgumentException($"Unknown restore option '{values.Keys.First()}'.");
@@ -32,7 +34,7 @@ public sealed record RestoreOptions(string ConfigurationPath, string LogLevel)
     }
 
     public static string Usage => """
-LTRTool restore --config FILE [--mode Plan] [--log-level Information]
+LTRTool restore --config FILE [--mode Plan] [--log-level Verbose]
 
 Read-only recovery-set validation and planning for pre-created NoSQL/Gremlin targets.
 The config is the same unified configuration used for backup; it must contain a restore section.
