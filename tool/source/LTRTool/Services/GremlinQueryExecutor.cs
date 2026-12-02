@@ -4,6 +4,7 @@ using Gremlin.Net.Driver.Exceptions;
 using Gremlin.Net.Structure.IO.GraphSON;
 using Serilog;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace CosmosLab.LTRTool;
 
@@ -27,7 +28,7 @@ public sealed class GremlinQueryExecutor(RequestChargeThrottle throttle, ILogger
         string query,
         CancellationToken cancellationToken)
     {
-        const int maxAttempts = 7;
+        const int maxAttempts = 12;
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -107,22 +108,78 @@ public sealed class GremlinQueryExecutor(RequestChargeThrottle throttle, ILogger
             text.Contains("RequestRateTooLarge", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static TimeSpan GetRetryDelay(ResponseException error, int attempt)
+    internal static TimeSpan GetRetryDelay(ResponseException error, int attempt) =>
+        CalculateRetryDelay(error.StatusAttributes, error.Message, attempt);
+
+    internal static TimeSpan CalculateRetryDelay(
+        IEnumerable<KeyValuePair<string, object>> statusAttributes,
+        string errorMessage,
+        int attempt)
     {
-        var retryAfter = error.StatusAttributes.FirstOrDefault(attribute =>
-            attribute.Key.Contains("retry", StringComparison.OrdinalIgnoreCase) &&
-            attribute.Key.Contains("ms", StringComparison.OrdinalIgnoreCase)).Value;
-        if (double.TryParse(Convert.ToString(retryAfter, CultureInfo.InvariantCulture),
-                NumberStyles.Float, CultureInfo.InvariantCulture, out var milliseconds) &&
-            double.IsFinite(milliseconds) && milliseconds is >= 0 and <= 30_000)
+        foreach (var attribute in statusAttributes.Where(attribute =>
+                     attribute.Key.Contains("retry", StringComparison.OrdinalIgnoreCase) &&
+                     attribute.Key.Contains("ms", StringComparison.OrdinalIgnoreCase)))
         {
-            return TimeSpan.FromMilliseconds(milliseconds);
+            if (TryParseRetryAfterMilliseconds(attribute.Value, out var milliseconds))
+            {
+                return NormalizeRetryDelay(milliseconds, attempt);
+            }
         }
-        if (retryAfter is not null)
+
+        var diagnosticMatch = Regex.Match(
+            errorMessage,
+            @"(?:RetryAfterInMs|Retry-After|retry-after-ms)[^0-9-]*(-?\d+(?:\.\d+)?)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (diagnosticMatch.Success &&
+            double.TryParse(
+                diagnosticMatch.Groups[1].Value,
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out var diagnosticMilliseconds) &&
+            double.IsFinite(diagnosticMilliseconds) &&
+            diagnosticMilliseconds >= 0)
         {
-            throw new InvalidDataException(
-                "Gremlin returned an invalid or excessive retry-after value.", error);
+            return NormalizeRetryDelay(diagnosticMilliseconds, attempt);
         }
-        return TimeSpan.FromMilliseconds(Math.Min(250 * Math.Pow(2, attempt - 1), 30_000));
+
+        return FallbackRetryDelay(attempt);
     }
+
+    private static bool TryParseRetryAfterMilliseconds(
+        object? value,
+        out double milliseconds)
+    {
+        if (value is JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.Number)
+            {
+                return element.TryGetDouble(out milliseconds) &&
+                    double.IsFinite(milliseconds) &&
+                    milliseconds >= 0;
+            }
+            value = element.ValueKind == JsonValueKind.String
+                ? element.GetString()
+                : element.GetRawText();
+        }
+        if (double.TryParse(
+                Convert.ToString(value, CultureInfo.InvariantCulture),
+                NumberStyles.Float,
+                CultureInfo.InvariantCulture,
+                out milliseconds))
+        {
+            return double.IsFinite(milliseconds) && milliseconds >= 0;
+        }
+        milliseconds = 0;
+        return false;
+    }
+
+    private static TimeSpan NormalizeRetryDelay(double milliseconds, int attempt) =>
+        TimeSpan.FromMilliseconds(Math.Max(
+            Math.Clamp(milliseconds, 250, 30_000),
+            FallbackRetryDelay(attempt).TotalMilliseconds));
+
+    private static TimeSpan FallbackRetryDelay(int attempt) =>
+        TimeSpan.FromMilliseconds(Math.Min(
+            250 * Math.Pow(2, Math.Max(0, attempt - 1)),
+            30_000));
 }

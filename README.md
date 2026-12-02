@@ -36,6 +36,7 @@ The generated ZIP contains:
 | --- | --- |
 | `tool/source/Common/` | Shared `Common` configuration and cloud-environment source. |
 | `tool/source/LTRTool/` | Modular C# source for `LTRTool`. |
+| `tool/source/LTRTool.Tests/` | Focused delivery regression tests, including resume and audit logging. |
 | `automation/Export-CosmosLTR.ps1` | Thin PowerShell 7.2 Runbook entry point. |
 | `automation/CosmosLtrRunbook/` | Embedded wrapper module for process launch and structured logs. |
 | `automation/Publish-CosmosRunbooks.ps1` | Generates, validates, publishes, and verifies the standalone Runbook. |
@@ -321,7 +322,7 @@ Automation Account without a managed identity.
 From the repository:
 
 ```powershell
-.\scripts\cosmos\delivery\Build-CosmosLTRDelivery.ps1 `
+.\Build-CosmosLTRDelivery.ps1 `
   -OutputDirectory .\dist\CosmosLTRDelivery `
   -CreateZip `
   -Force
@@ -329,8 +330,8 @@ From the repository:
 
 This command does not compile or include any binaries. The delivery process:
 
-1. Copies `LTRTool` and `Common` source.
-2. Copies Automation Runbook source and publication/start scripts.
+1. Copies the already-validated `LTRTool`, `Common`, and `LTRTool.Tests` delivery source.
+2. Copies the matching delivery Automation Runbook source and publication/start scripts.
 3. Copies configuration examples, worker installer, RBAC script, and this guide.
 4. Produces `SHA256SUMS.txt`.
 

@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using CosmosLab.Common;
 using Serilog;
+using Serilog.Context;
 
 namespace CosmosLab.LTRTool.Tests;
 
@@ -44,6 +45,49 @@ public sealed class AuditLoggingTests
                 7,
                 first.RootElement.GetProperty("Sequence").GetInt32());
             Assert.IsTrue(lines[0].Contains("\"@l\":\"Debug\"", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task LocalAuditLogDeduplicatesCaseOnlyPropertyNames()
+    {
+        var root = Path.Combine(
+            Path.GetTempPath(), $"ltr-audit-case-tests-{Guid.NewGuid():N}");
+        try
+        {
+            var session = LtrLogging.Create(
+                "backup",
+                "AzureChinaCloud",
+                "Information",
+                root,
+                new LtrLoggingSettings(BlobEnabled: false),
+                blobEndpoint: null,
+                credential: null);
+            using (LogContext.PushProperty("backupId", "backup-1"))
+            {
+                session.Logger.Information(
+                    "Backup {BackupId}", "backup-1");
+            }
+            await session.DisposeAsync();
+
+            var lines = await File.ReadAllLinesAsync(session.LocalLogPath!);
+            Assert.HasCount(1, lines);
+            using var document = JsonDocument.Parse(lines[0]);
+            var duplicates = document.RootElement.EnumerateObject()
+                .GroupBy(property => property.Name, StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Count() > 1)
+                .ToArray();
+            Assert.HasCount(0, duplicates);
+            Assert.AreEqual(
+                "backup-1",
+                document.RootElement.GetProperty("backupId").GetString());
         }
         finally
         {

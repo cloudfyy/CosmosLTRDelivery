@@ -9,6 +9,60 @@ namespace CosmosLab.LTRTool.Tests;
 public sealed class GremlinRecoveryFormatTests
 {
     [TestMethod]
+    public void GremlinRetryDelayHonorsSmallServerHintsWithoutRetryingTooFast()
+    {
+        var delay = GremlinQueryExecutor.CalculateRetryDelay(
+            new Dictionary<string, object>
+            {
+                ["x-ms-retry-after-ms"] = "35"
+            },
+            "no embedded retry hint",
+            1);
+        Assert.AreEqual(TimeSpan.FromMilliseconds(250), delay);
+    }
+
+    [TestMethod]
+    public void GremlinRetryDelayHandlesStructuredAndDiagnosticHints()
+    {
+        using var document = JsonDocument.Parse("35");
+        var attributes = new Dictionary<string, object>
+        {
+            ["x-ms-retry-after-ms"] = document.RootElement.Clone()
+        };
+        Assert.AreEqual(
+            TimeSpan.FromMilliseconds(250),
+            GremlinQueryExecutor.CalculateRetryDelay(
+                attributes, "no embedded retry hint", 1));
+        Assert.AreEqual(
+            TimeSpan.FromMilliseconds(1000),
+            GremlinQueryExecutor.CalculateRetryDelay(
+                [], "RetryAfterInMs\":\"35\"", 3));
+    }
+
+    [TestMethod]
+    public void GremlinRetryDelayFallsBackAndCapsInvalidServerHints()
+    {
+        Assert.AreEqual(
+            TimeSpan.FromMilliseconds(1000),
+            GremlinQueryExecutor.CalculateRetryDelay(
+                new Dictionary<string, object>
+                {
+                    ["x-ms-retry-after-ms"] = "not-a-number"
+                },
+                string.Empty,
+                3));
+        Assert.AreEqual(
+            TimeSpan.FromMilliseconds(30_000),
+            GremlinQueryExecutor.CalculateRetryDelay(
+                new Dictionary<string, object>
+                {
+                    ["x-ms-retry-after-ms"] = "60000"
+                },
+                string.Empty,
+                1));
+    }
+
+    [TestMethod]
     public void VertexNormalizationPreservesMultiPropertiesAndMetaProperties()
     {
         const string raw = """
