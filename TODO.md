@@ -114,16 +114,16 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     source isolation, and cleanup explicit.
   - Do not describe a live-source export as a guaranteed fixed-time graph snapshot.
 
-- [ ] **P0: Validate graph integrity before publishing the backup.**
-  - Sources: [export-time sample validation](tool/source/LTRTool/Services/GremlinExportService.cs#L134)
-    and [existing graph inspection](tool/source/LTRTool/Services/Restore/RestoreDataInspector.cs#L161).
-  - A vertex sample and correct file hashes do not prove that exported edges
-    reference exported vertices.
-  - Extract/reuse existing inspection to reject duplicate vertex/edge identities,
-    missing or contradictory endpoint identities and partition keys, and
-    inconsistent vertex/edge or per-label counts before writing `COMPLETED`.
-  - Cover a vertex and its edge being created between the vertex and edge export
-    phases, as well as malformed or incomplete local backup files.
+- [x] **P0: Validate graph integrity before publishing the backup.**
+  - [Backup validation](tool/source/LTRTool/Services/RecoverySetValidator.cs) reuses the
+    [local graph inspector](tool/source/LTRTool/Services/Restore/RestoreDataInspector.cs)
+    before uploading any backup payload, without querying the source again.
+  - It rejects duplicate identities, missing or mismatched edge endpoints,
+    malformed records, and count and label discrepancies. Tests also cover
+    valid cross-partition edges when ARM omits the partition-key version.
+  - This checks exported files even when the source is an operator-prepared PITR
+    account. It does not independently verify PITR, source completeness, or
+    restore target compatibility.
 
 - [ ] **P1: Strengthen graph pagination and resume boundaries.**
   - Sources: [range query construction](tool/source/LTRTool/Models/GremlinRecoveryFormat.cs#L29)

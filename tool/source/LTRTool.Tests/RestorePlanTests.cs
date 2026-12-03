@@ -329,6 +329,101 @@ public sealed class RestorePlanTests
     }
 
     [TestMethod]
+    public async Task GremlinBackupValidatesCrossPartitionEdgesWithoutAnArmPartitionKeyVersion()
+    {
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("a", "p1"), Vertex("b", "p2"), Vertex("b", "p3")],
+            [Edge("ab", "a", "p1", "b", "p3")]);
+        var partitionKey = fixture.Manifest.Containers[0].ContainerProperties["partitionKey"]!.AsObject();
+        partitionKey.Remove("version");
+        SetSourceSample(fixture, 1, observation: false);
+
+        var validation = await fixture.ValidateBackupAsync();
+
+        Assert.IsTrue(validation.ItemCountsValid);
+        var audit = fixture.Events.Events.Single(item => item.MessageTemplate.Text.StartsWith(
+            "Gremlin backup graph validated", StringComparison.Ordinal));
+        Assert.AreEqual(new ScalarValue("source"), audit.Properties["Graph"]);
+        Assert.AreEqual(new ScalarValue(3L), audit.Properties["VertexCount"]);
+        Assert.AreEqual(new ScalarValue(1L), audit.Properties["EdgeCount"]);
+        var inspected = fixture.Events.Events.Single(item => item.MessageTemplate.Text.StartsWith(
+            "Recovery records inspected", StringComparison.Ordinal));
+        Assert.AreEqual(new ScalarValue("backupValidation"), inspected.Properties["stage"]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Blocked", plan.Status);
+        var finding = plan.Findings.Single(item => item.Code == "SourceNotRecoverable");
+        Assert.Contains("Partition-key version", finding.Message, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow("missing endpoint", "references a missing vertex")]
+    [DataRow("wrong partition", "references a missing vertex")]
+    [DataRow("duplicate vertex", "Duplicate Gremlin vertex identity")]
+    [DataRow("duplicate edge", "Duplicate Gremlin edge identity")]
+    [DataRow("missing endpoint key", "omitted field 'partitionKey'")]
+    public async Task GremlinBackupRejectsInvalidGraphRecordsBeforePublication(
+        string damage, string expectedError)
+    {
+        var a = Vertex("a", "p1");
+        var b = Vertex("b", "p2");
+        var ab = Edge("ab", "a", "p1", "b", "p2");
+        var vertices = damage switch
+        {
+            "missing endpoint" => [a],
+            "duplicate vertex" => [a, b, b],
+            _ => new[] { a, b }
+        };
+        var edges = damage switch
+        {
+            "wrong partition" => [Edge("ab", "a", "p1", "b", "wrong-partition")],
+            "duplicate edge" => [ab, ab],
+            "missing endpoint key" => [WithoutEndpointKey(ab)],
+            _ => new[] { ab }
+        };
+        using var fixture = PlanFixture.Gremlin(vertices, edges);
+        SetSourceSample(fixture, 1, observation: false);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateBackupAsync());
+
+        Assert.Contains(expectedError, error.Message, StringComparison.Ordinal);
+        Assert.Contains("data/db/source/", error.Message, StringComparison.Ordinal);
+        Assert.Contains("line=", error.Message, StringComparison.Ordinal);
+        var rejected = fixture.Events.Events.Single(item => item.Level == LogEventLevel.Error);
+        Assert.AreEqual(new ScalarValue("backupValidation"), rejected.Properties["stage"]);
+        Assert.HasCount(
+            0, Directory.GetFiles(fixture.BackupWorkRoot, "*.sqlite3", SearchOption.AllDirectories));
+    }
+
+    [TestMethod]
+    public async Task GremlinBackupRejectsIncorrectPerLabelCountsEvenWhenTotalsMatch()
+    {
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("a", "p1"), Vertex("b", "p2")],
+            [Edge("ab", "a", "p1", "b", "p2")]);
+        var graph = fixture.Manifest.Containers.Single();
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            Containers =
+            [
+                graph with
+                {
+                    GremlinStatistics = graph.GremlinStatistics! with
+                    {
+                        EdgeCountsByLabel = new Dictionary<string, long> { ["unrelated-label"] = 1 }
+                    }
+                }
+            ]
+        });
+        SetSourceSample(fixture, 1, observation: false);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ValidateBackupAsync());
+
+        Assert.Contains("Gremlin vertex/edge counts", error.Message, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public async Task HierarchicalKeysDistinguishMissingAndNullComponents()
     {
         using var fixture = PlanFixture.NoSql(
@@ -610,6 +705,13 @@ public sealed class RestorePlanTests
         inVertex = new { id = inId, label = "person", partitionKey = inPartition },
         properties = new { weight = new[] { 2 } }
     });
+
+    private static string WithoutEndpointKey(string edge)
+    {
+        var record = JsonNode.Parse(edge)!.AsObject();
+        record["inVertex"]!.AsObject().Remove("partitionKey");
+        return record.ToJsonString();
+    }
 }
 
 internal sealed class PlanFixture : IDisposable

@@ -33,7 +33,8 @@ public sealed class RestorePlanBuilder(
         }
 
         using (var inspector = new RestoreDataInspector(
-            Path.Combine(workRoot, "analysis", "identities.db"), logger))
+            Path.Combine(workRoot, "analysis", "identities.db"),
+            logger.ForContext("stage", "sourceValidation")))
         {
             foreach (var mapping in configuration.Target.Containers.OrderBy(
                 mapping => mapping.Key, StringComparer.Ordinal))

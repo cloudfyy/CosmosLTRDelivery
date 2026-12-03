@@ -14,7 +14,7 @@ public sealed class RestoreDataInspector : IDisposable
 
     public RestoreDataInspector(string indexPath, ILogger logger)
     {
-        this.logger = logger.ForContext<RestoreDataInspector>().ForContext("stage", "sourceValidation");
+        this.logger = logger.ForContext<RestoreDataInspector>();
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(indexPath))!);
         using (new FileStream(indexPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
@@ -55,18 +55,32 @@ public sealed class RestoreDataInspector : IDisposable
         ContainerRecoveryMetadata container,
         CancellationToken cancellationToken = default) =>
         InspectAsync(
-            recoverySet.Manifest, recoverySet.Files, container, cancellationToken);
+            recoverySet.Manifest, recoverySet.Files, container,
+            ReadPartitionKeyPaths(container.ContainerProperties), cancellationToken);
 
-    public async Task<RestoreDataInspection> InspectAsync(
+    internal Task<RestoreDataInspection> InspectBackupAsync(
         RecoveryManifest manifest,
         IReadOnlyDictionary<string, string> localFiles,
         ContainerRecoveryMetadata container,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken)
+    {
+        // Gremlin ARM metadata can omit the partition-key version; local graph checks only need the path.
+        var paths = container.Api == nameof(LtrApi.Gremlin)
+            ? new[] { $"/{GremlinRecoveryFormat.PartitionKeyProperty(container.ContainerProperties)}" }
+            : ReadPartitionKeyPaths(container.ContainerProperties);
+        return InspectAsync(manifest, localFiles, container, paths, cancellationToken);
+    }
+
+    private async Task<RestoreDataInspection> InspectAsync(
+        RecoveryManifest manifest,
+        IReadOnlyDictionary<string, string> localFiles,
+        ContainerRecoveryMetadata container,
+        string[] paths,
+        CancellationToken cancellationToken)
     {
         logger.Information(
             "Inspecting recovery records. Database={Database} Container={Container} Api={Api}",
             container.Database, container.Container, container.Api);
-        var paths = ReadPartitionKeyPaths(container.ContainerProperties);
         var dataPrefix = $"data/{container.Database}/{container.Container}/";
         var deltaPrefix = $"changefeed/{container.Database}/{container.Container}/";
         var data = manifest.Files.Where(file =>

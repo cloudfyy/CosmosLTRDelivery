@@ -762,7 +762,7 @@ PITR workflow from the design brief:
 | Parallel export by partition/range | Not implemented; v2 pages are currently exported sequentially. |
 | Paged edge export with complete endpoints | Implemented in schema v2 with `outVertex`/`inVertex` identities and partition keys. |
 | Manifest/checksums and vertex/edge label counts | Implemented. |
-| Graph-integrity and critical traversal validation | Restore planning validates endpoint integrity, but export-time `graph-integrity.json` is not implemented. |
+| Graph-integrity and critical traversal validation | Local graph integrity is checked before upload and again during restore planning. A separate `graph-integrity.json` report and critical traversal comparisons are not implemented. |
 | Region B validation | Implemented as RA-GRS/RA-GZRS read-endpoint verification, not an explicit secondary-copy operation managed by this tool. |
 | Delete temporary PITR account after Region B validation | Not implemented. |
 | 13-month retention | Implemented for completed primary Recovery Sets. |
@@ -907,6 +907,13 @@ Gremlin export:
 - Extracts both edge endpoints with labels and partition keys.
 - Resumes only verified compressed parts. The SQLite checkpoint records the next
   offset and label totals; a missing/corrupt part restarts that graph stream.
+- Before uploading backup files, streams the local vertex and edge parts through
+  the same disk-backed identity index used by restore planning. Duplicate
+  identities, missing or mismatched edge endpoints, invalid records, and count
+  or label-total discrepancies block publication. This also applies to exports
+  from an operator-prepared PITR account. It checks the artifact without reading
+  the source again; it does not prove that the export contains every source
+  record or that the source represents a fixed point in time.
 
 ARM metadata reads:
 

@@ -52,9 +52,7 @@ public static class RecoverySetValidator
                     sample.ResultCount, sample.Passed, LiveSourceObservationMode);
             }
 
-            var noSqlContainers = manifest.Containers
-                .Where(container => container.Api == "NoSql").ToArray();
-            if (noSqlContainers.Length != 0)
+            if (manifest.Containers.Length != 0)
             {
                 var localFiles = files.ToDictionary(
                     file => file.RelativePath, file => file.LocalPath, StringComparer.Ordinal);
@@ -65,10 +63,21 @@ public static class RecoverySetValidator
                 {
                     using var inspector = new RestoreDataInspector(
                         Path.Combine(validationRoot, "identities.sqlite3"), validationLogger);
-                    foreach (var container in noSqlContainers)
+                    foreach (var container in manifest.Containers)
                     {
-                        var inspection = await inspector.InspectAsync(
+                        var inspection = await inspector.InspectBackupAsync(
                             manifest, localFiles, container, cancellationToken);
+                        if (container.Api == nameof(LtrApi.Gremlin))
+                        {
+                            validationLogger.Information(
+                                "Gremlin backup graph validated before publication. " +
+                                "BackupId={BackupId} Database={Database} Graph={Graph} " +
+                                "Vertices={VertexCount} Edges={EdgeCount}",
+                                manifest.BackupId, container.Database, container.Container,
+                                inspection.Vertices, inspection.Edges);
+                            continue;
+                        }
+
                         validationLogger.Information(
                             "NoSQL backup replay validated before publication. " +
                             "BackupId={BackupId} Database={Database} Container={Container} " +
