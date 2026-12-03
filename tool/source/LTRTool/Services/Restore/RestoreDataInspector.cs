@@ -50,8 +50,16 @@ public sealed class RestoreDataInspector : IDisposable
         }
     }
 
-    public async Task<RestoreDataInspection> InspectAsync(
+    public Task<RestoreDataInspection> InspectAsync(
         ValidatedRecoverySet recoverySet,
+        ContainerRecoveryMetadata container,
+        CancellationToken cancellationToken = default) =>
+        InspectAsync(
+            recoverySet.Manifest, recoverySet.Files, container, cancellationToken);
+
+    public async Task<RestoreDataInspection> InspectAsync(
+        RecoveryManifest manifest,
+        IReadOnlyDictionary<string, string> localFiles,
         ContainerRecoveryMetadata container,
         CancellationToken cancellationToken = default)
     {
@@ -61,10 +69,10 @@ public sealed class RestoreDataInspector : IDisposable
         var paths = ReadPartitionKeyPaths(container.ContainerProperties);
         var dataPrefix = $"data/{container.Database}/{container.Container}/";
         var deltaPrefix = $"changefeed/{container.Database}/{container.Container}/";
-        var data = recoverySet.Manifest.Files.Where(file =>
+        var data = manifest.Files.Where(file =>
             file.Path.StartsWith(dataPrefix, StringComparison.Ordinal))
             .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
-        var delta = recoverySet.Manifest.Files.Where(file =>
+        var delta = manifest.Files.Where(file =>
             file.Path.StartsWith(deltaPrefix, StringComparison.Ordinal))
             .OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
         var expiringTtl = IsPositive(container.ContainerProperties["defaultTtl"]);
@@ -86,7 +94,7 @@ public sealed class RestoreDataInspector : IDisposable
                 {
                     throw new InvalidDataException("NoSQL data/delta filenames do not match schema version 1.");
                 }
-                var positions = recoverySet.Manifest.ChangeFeedPositions.Where(position =>
+                var positions = manifest.ChangeFeedPositions.Where(position =>
                     position.Database == container.Database && position.Container == container.Container).ToArray();
                 var changeFeedModeValid = container.ChangeFeedMode is
                     "LatestVersion" or "AllVersionsAndDeletes";
@@ -99,7 +107,7 @@ public sealed class RestoreDataInspector : IDisposable
                 foreach (var file in data.Concat(delta))
                 {
                     var isDelta = file.Path.StartsWith(deltaPrefix, StringComparison.Ordinal);
-                    var count = await ScanAsync(recoverySet, file, item =>
+                    var count = await ScanAsync(localFiles, file, item =>
                     {
                         if (isDelta &&
                             container.ChangeFeedMode == "AllVersionsAndDeletes")
@@ -158,7 +166,7 @@ public sealed class RestoreDataInspector : IDisposable
                     throw new InvalidDataException(
                         "Gremlin requires one top-level partition key and schema-v2 vertex/edge files.");
                 }
-                vertices = await ScanManyAsync(recoverySet, vertexFiles, vertex =>
+                vertices = await ScanManyAsync(localFiles, vertexFiles, vertex =>
                 {
                     ValidateGraphRecord(vertex, "vertex");
                     ValidateGraphProperties(vertex, vertex: true);
@@ -172,7 +180,7 @@ public sealed class RestoreDataInspector : IDisposable
                     }
                     expiringTtl |= HasPositiveGraphTtl(vertex);
                 }, cancellationToken);
-                edges = await ScanManyAsync(recoverySet, edgeFiles, edge =>
+                edges = await ScanManyAsync(localFiles, edgeFiles, edge =>
                 {
                     ValidateGraphRecord(edge, "edge");
                     ValidateGraphProperties(edge, vertex: false);
@@ -256,14 +264,14 @@ public sealed class RestoreDataInspector : IDisposable
     }
 
     private static async Task<long> ScanAsync(
-        ValidatedRecoverySet recoverySet,
+        IReadOnlyDictionary<string, string> localFiles,
         RecoveryFile file,
         Action<JsonElement> inspect,
         CancellationToken cancellationToken)
     {
         long lineNumber = 0;
         await foreach (var line in GzipJsonLines.ReadLinesAsync(
-            recoverySet.Files[file.Path], cancellationToken))
+            localFiles[file.Path], cancellationToken))
         {
             lineNumber++;
             try
@@ -294,7 +302,7 @@ public sealed class RestoreDataInspector : IDisposable
     }
 
     private static async Task<long> ScanManyAsync(
-        ValidatedRecoverySet recoverySet,
+        IReadOnlyDictionary<string, string> localFiles,
         IEnumerable<RecoveryFile> files,
         Action<JsonElement> inspect,
         CancellationToken cancellationToken)
@@ -302,7 +310,7 @@ public sealed class RestoreDataInspector : IDisposable
         long count = 0;
         foreach (var file in files)
         {
-            count += await ScanAsync(recoverySet, file, inspect, cancellationToken);
+            count += await ScanAsync(localFiles, file, inspect, cancellationToken);
         }
         return count;
     }

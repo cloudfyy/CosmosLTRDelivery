@@ -94,6 +94,8 @@ public sealed class NoSqlExportService
         {
             var containerSnapshot = await metadata.ReadContainerAsync(
                 client, target, containerName, cancellationToken);
+            containerSnapshot.Metadata[RecoverySetValidator.SampleQueryModeProperty] =
+                RecoverySetValidator.LiveSourceObservationMode;
             files.Add(await CheckpointedJsonFile.WriteAsync(
                 workRoot,
                 $"metadata/containers/{containerName}.json",

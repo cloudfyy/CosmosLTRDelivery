@@ -44,14 +44,6 @@ public sealed class RecoverySetFinalizer
             validateOperation);
         var stagedFiles = export.Files.ToList();
 
-        await RecoverySetValidator.ValidateAsync(
-            stagedFiles, export.Containers, cancellationToken);
-        var failedSamples = export.SampleQueries.Where(sample => !sample.Passed).ToArray();
-        if (failedSamples.Length != 0)
-        {
-            throw new InvalidDataException(
-                $"Sample-query validation failed for {failedSamples.Length} resource(s).");
-        }
         var itemCountValid = export.ItemCounts.All(item => item.Value >= 0);
         var checksumValid = stagedFiles.All(file => file.ByteCount >= 0 &&
             file.Sha256.Length == 64);
@@ -97,6 +89,9 @@ public sealed class RecoverySetFinalizer
                 0,
                 null),
             status: "Staging");
+        validation = await RecoverySetValidator.ValidateAsync(
+            manifest, stagedFiles, workRoot, logger, cancellationToken);
+        manifest = manifest with { Validation = validation };
         var manifestPath = Path.Combine(workRoot, "manifest.json");
         await WriteManifestAsync(manifestPath, manifest, cancellationToken);
         stagedFiles.Add(await FileIntegrity.CreateRecordAsync(

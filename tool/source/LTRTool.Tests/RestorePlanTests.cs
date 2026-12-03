@@ -160,6 +160,112 @@ public sealed class RestorePlanTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NoSqlBackupValidatesReplayDespiteLiveSourcePresenceChanges(bool deleteAll)
+    {
+        using var fixture = PlanFixture.NoSql(
+            deleteAll
+                ? ["""{"id":"a","pk":"one","value":"never-log-backup-value"}"""]
+                : [],
+            deleteAll
+                ? ["""{"metadata":{"operationType":"delete","lsn":12,"id":"a","partitionKey":{"pk":"one"}}}"""]
+                : ["""{"current":{"id":"a","pk":"one","value":"never-log-backup-value"},"metadata":{"operationType":"create","lsn":12}}"""],
+            changeFeedMode: NoSqlChangeFeedMode.AllVersionsAndDeletes);
+        var expectedDocuments = deleteAll ? 0L : 1L;
+        SetSourceSample(fixture, expectedDocuments, observation: true);
+        Assert.IsFalse(fixture.Manifest.Validation.SampleQueries.Single().Passed);
+
+        var validation = await fixture.ValidateBackupAsync();
+
+        Assert.IsTrue(validation.SampleQueriesValid);
+        Assert.IsFalse(validation.SampleQueries.Single().Passed);
+        Assert.IsNotEmpty(validation.Warnings);
+        var replay = fixture.Events.Events.Single(item =>
+            item.MessageTemplate.Text.StartsWith(
+                "NoSQL backup replay validated", StringComparison.Ordinal));
+        Assert.AreEqual(
+            new ScalarValue(expectedDocuments), replay.Properties["ExpectedDocuments"]);
+        Assert.IsTrue(fixture.Events.Events.Any(item => item.Level == LogEventLevel.Warning));
+        Assert.IsFalse(string.Join("\n", fixture.Events.Events.Select(item => item.RenderMessage()))
+            .Contains("never-log-backup-value", StringComparison.Ordinal));
+
+        fixture.ReplaceManifest(fixture.Manifest with { Validation = validation });
+        var plan = await fixture.RunAsync();
+        Assert.AreEqual("Ready", plan.Status);
+        Assert.AreEqual(expected: expectedDocuments, actual: plan.Resources.Single().ExpectedDocuments);
+    }
+
+    [TestMethod]
+    public async Task NoSqlBackupRejectsMalformedDeltaAndCleansValidationIndex()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one"}"""],
+            ["""{"metadata":{"operationType":"delete","lsn":12,"partitionKey":{"pk":"one"}}}"""],
+            changeFeedMode: NoSqlChangeFeedMode.AllVersionsAndDeletes);
+        SetSourceSample(fixture, 0, observation: true);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.ValidateBackupAsync());
+
+        Assert.Contains("metadata.id", error.Message, StringComparison.Ordinal);
+        Assert.IsTrue(fixture.Events.Events.Any(item => item.Level == LogEventLevel.Error));
+        Assert.HasCount(
+            0, Directory.GetFiles(fixture.BackupWorkRoot, "*.sqlite3", SearchOption.AllDirectories));
+    }
+
+    [TestMethod]
+    public async Task NoSqlBackupRejectsDuplicateFullExportIdentities()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one"}""", """{"id":"a","pk":"one","value":2}"""]);
+        SetSourceSample(fixture, 1, observation: true);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.ValidateBackupAsync());
+
+        Assert.Contains("Duplicate id and partition key", error.Message, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task NoSqlBackupRejectsDeltaCountMismatch()
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one"}"""],
+            ["""{"current":{"id":"b","pk":"two"},"metadata":{"operationType":"create","lsn":12}}"""],
+            changeFeedMode: NoSqlChangeFeedMode.AllVersionsAndDeletes);
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            ChangeFeedPositions =
+            [
+                fixture.Manifest.ChangeFeedPositions[0] with { ChangeCount = 2 }
+            ]
+        });
+        SetSourceSample(fixture, 1, observation: true);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.ValidateBackupAsync());
+
+        Assert.Contains("NoSQL record counts disagree", error.Message, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    [DataRow(LtrApi.NoSql)]
+    [DataRow(LtrApi.Gremlin)]
+    public async Task BackupValidationStillRejectsLegacyAndGremlinSampleFailures(LtrApi api)
+    {
+        using var fixture = api == LtrApi.NoSql
+            ? PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ])
+            : PlanFixture.Gremlin([Vertex("a", "one")], []);
+        SetSourceSample(fixture, 0, observation: false);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.ValidateBackupAsync());
+
+        Assert.Contains("Sample-query validation failed", error.Message, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
     public async Task HierarchicalKeysDistinguishMissingAndNullComponents()
     {
         using var fixture = PlanFixture.NoSql(
@@ -390,6 +496,28 @@ public sealed class RestorePlanTests
         Assert.Throws<JsonException>(() => fixture.LoadConfiguration(json));
     }
 
+    private static void SetSourceSample(PlanFixture fixture, long resultCount, bool observation)
+    {
+        var container = fixture.Manifest.Containers.Single();
+        if (observation)
+        {
+            container.ContainerProperties[RecoverySetValidator.SampleQueryModeProperty] =
+                RecoverySetValidator.LiveSourceObservationMode;
+        }
+        fixture.ReplaceManifest(fixture.Manifest with
+        {
+            Validation = fixture.Manifest.Validation with
+            {
+                SampleQueries =
+                [
+                    new SampleQueryValidation(
+                        container.Database, container.Container, "source-query", resultCount, 0,
+                        container.ItemCount == 0 ? resultCount == 0 : resultCount > 0)
+                ]
+            }
+        });
+    }
+
     private static string Vertex(string id, string partition) => JsonSerializer.Serialize(new
     {
         schemaVersion = RecoverySetSchema.CurrentVersion,
@@ -430,8 +558,14 @@ internal sealed class PlanFixture : IDisposable
     public RecordingLogSink Events { get; } = new();
     public RecoveryManifest Manifest { get; private set; }
     public RestoreConfiguration Configuration { get; set; }
+    public string BackupWorkRoot => Path.Combine(root, "backup-validation");
 
-    private PlanFixture(LtrApi api, string[] documents, string[]? extra, string[] paths)
+    private PlanFixture(
+        LtrApi api,
+        string[] documents,
+        string[]? extra,
+        string[] paths,
+        NoSqlChangeFeedMode changeFeedMode = NoSqlChangeFeedMode.LatestVersion)
     {
         logger = new LoggerConfiguration().Enrich.FromLogContext().WriteTo.Sink(Events).CreateLogger();
         var metadata = JsonNode.Parse("""
@@ -486,7 +620,7 @@ internal sealed class PlanFixture : IDisposable
             "sourceaccount", api.ToString(), "chinanorth3", "AzureChinaCloud", "test", "1",
             new JsonObject(), new JsonObject(),
             [new ContainerRecoveryMetadata("db", "source", api.ToString(), metadata,
-                sealedFeed ? "LatestVersion" : "NotRequested", sealedFeed, count, 0,
+                sealedFeed ? changeFeedMode.ToString() : "NotRequested", sealedFeed, count, 0,
                 api == LtrApi.Gremlin
                     ? new GremlinRecoveryStatistics(
                         documents.LongLength,
@@ -503,8 +637,12 @@ internal sealed class PlanFixture : IDisposable
         ReplaceManifest(Manifest);
     }
 
-    public static PlanFixture NoSql(string[] documents, string[]? delta = null, string[]? paths = null) =>
-        new(LtrApi.NoSql, documents, delta, paths ?? ["/pk"]);
+    public static PlanFixture NoSql(
+        string[] documents,
+        string[]? delta = null,
+        string[]? paths = null,
+        NoSqlChangeFeedMode changeFeedMode = NoSqlChangeFeedMode.LatestVersion) =>
+        new(LtrApi.NoSql, documents, delta, paths ?? ["/pk"], changeFeedMode);
 
     public static PlanFixture Gremlin(string[] vertices, string[] edges) =>
         new(LtrApi.Gremlin, vertices, edges, ["/pk"]);
@@ -517,6 +655,17 @@ internal sealed class PlanFixture : IDisposable
 
     public Task<RestorePlan> RunAsync() =>
         new RestoreApplication(Configuration, Source, Target, logger).RunAsync();
+
+    public async Task<RecoveryValidation> ValidateBackupAsync()
+    {
+        var recoverySet = await new RecoverySetReader(Source, logger).ReadAsync(
+            Configuration, BackupWorkRoot);
+        var files = recoverySet.Manifest.Files.Select(file => new LocalRecoveryFile(
+            file.Path, recoverySet.Files[file.Path], file.ItemCount, file.Bytes,
+            file.Sha256, file.RequestCharge)).ToArray();
+        return await RecoverySetValidator.ValidateAsync(
+            recoverySet.Manifest, files, BackupWorkRoot, logger);
+    }
 
     public RestoreConfiguration LoadConfiguration(JsonObject json)
     {

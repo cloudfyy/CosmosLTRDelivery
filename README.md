@@ -844,6 +844,19 @@ NoSQL export:
   page files.
 - Uses `backup.noSqlChangeFeedMode`; AVD pages validate and retain each raw
   create/replace/delete envelope, including delete identity metadata.
+- Reuses the restore-side local inspector before publishing to validate full
+  record identities, replay create/replace/delete identities, and verify delta
+  counts against the recorded Change Feed positions.
+
+Generated NoSQL container metadata sets `sampleQueryValidationMode` to
+`LiveSourceObservation`; this is not a configuration option. Its sample-query
+`passed` field records only whether the live source's empty/nonempty state
+matches the full-export baseline. A mismatch is retained and logged as a warning,
+not treated as proof that the backup is invalid. The manifest explicitly records
+this distinction in its validation warnings. Source-query failures still fail
+the operation, and local identity/delete replay must pass before any Blob
+publication. Legacy samples without this metadata and Gremlin samples retain
+their existing blocking behavior. The schema-v2 manifest shape is unchanged.
 
 Gremlin export:
 

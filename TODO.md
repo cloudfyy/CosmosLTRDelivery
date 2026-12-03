@@ -39,17 +39,19 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
 
 ## NoSQL
 
-- [ ] **P0: Validate the replayed backup instead of comparing live samples with the full-export count.**
-  - Source: [NoSqlExportService.RunSampleQueryAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L728).
-  - The current check can reject a valid AVD backup when the full export is
-    empty but the delta contains creates, or when the delta deletes every
-    document from a nonempty full export.
-  - Extract and reuse the NoSQL identity/delete replay validation in
-    [RestoreDataInspector](tool/source/LTRTool/Services/Restore/RestoreDataInspector.cs#L101)
-    before publishing the backup.
-  - Validate full-export identities, delta records, and post-replay state.
-    Keep source-query failures explicit; distinguish live-source observations
-    from backup replay validation.
+- [x] **P0: Validate the replayed backup instead of comparing live samples with the full-export count.**
+  - Source: [RecoverySetValidator](tool/source/LTRTool/Services/RecoverySetValidator.cs).
+  - Generated NoSQL metadata explicitly marks source samples as live
+    observations. Presence mismatches remain visible in the manifest and
+    structured warning logs without rejecting a valid replayed backup.
+  - Reused [RestoreDataInspector](tool/source/LTRTool/Services/Restore/RestoreDataInspector.cs)
+    for local full-export identity and delta/delete replay checks before Blob
+    publication, including recorded Change Feed counts.
+  - Source-query failures remain fatal. Legacy sample behavior, Gremlin sample
+    behavior, and the schema-v2 manifest shape remain unchanged.
+  - Added regressions for empty/nonempty source transitions, malformed deltas,
+    duplicate identities, delta count mismatches, temporary-index cleanup,
+    structured logs, and strict-reader restore round trips.
 
 - [ ] **P0: Bind Change Feed start checkpoints to their full-export baseline.**
   - Sources: [start checkpoint recovery](tool/source/LTRTool/Services/NoSqlExportService.cs#L385)
