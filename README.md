@@ -1,12 +1,16 @@
 # Cosmos DB Long-Term Retention Tool Deployment Guide
 
+- [Configuration reference](doc/config.md)
+- [Development log](doc/DEVELOPMENT.md)
+- [Open work](doc/TODO.md)
+
 ## 1. Purpose
 
 This package installs the Cosmos DB Long-Term Retention Tool (`LTRTool`) and an
 Azure Automation PowerShell 7.2 runbook on an existing environment. It does not
-create or modify a Cosmos DB account, Storage account, Virtual Network, private
-endpoint, Automation Account, or Hybrid Runbook Worker. Read-only restore planning
-is available; actual restore execution is not yet included.
+provision Cosmos DB, Storage, networking, Automation Accounts, or Hybrid
+Workers. Restore supports read-only planning and explicit `CreateOnly`
+execution against pre-created, isolated empty targets.
 
 The package supports:
 
@@ -20,7 +24,7 @@ The package supports:
 - SHA-256 checksums, item counts, sampled query validation, and a manifest.
 - A `STAGING` to `COMPLETED` publication sequence.
 - Read-only inventory of completed monthly Recovery Sets.
-- Read-only restore planning for pre-created NoSQL and Gremlin targets.
+- Restore planning and `CreateOnly Apply` for pre-created NoSQL and Gremlin targets.
 - 13-month completed-set retention by default.
 - Optional read-access geo-redundant (`RA-GRS`/`RA-GZRS`) Region B validation.
 
@@ -42,7 +46,8 @@ The generated ZIP contains:
 | `automation/CosmosLtrRunbook/` | Embedded wrapper module for process launch and structured logs. |
 | `automation/Publish-CosmosRunbooks.ps1` | Generates, validates, publishes, and verifies the standalone Runbook. |
 | `automation/Start-CosmosBackup.ps1` | Starts a parameterized Runbook job on a Hybrid Worker. |
-| `config/` | NoSQL and Gremlin export and restore-plan configuration examples. |
+| `config/` | NoSQL and Gremlin backup and restore configuration examples. |
+| `doc/` | Configuration reference, development log, and open work. |
 | `rbac/Grant-CosmosLTRPermissions.ps1` | Idempotent data-plane, metadata-read, and Storage role setup. |
 | `worker/Install-CosmosLTRTool.sh` | Installs a prepared publish output and configuration on Linux. |
 | `package.json` | Build metadata. |
@@ -333,7 +338,7 @@ This command does not compile or include any binaries. The delivery process:
 
 1. Copies the already-validated `LTRTool`, `Common`, and `LTRTool.Tests` delivery source.
 2. Copies the matching delivery Automation Runbook source and publication/start scripts.
-3. Copies configuration examples, worker installer, RBAC script, and this guide.
+3. Copies configuration examples, worker installer, RBAC script, and documentation.
 4. Produces `SHA256SUMS.txt`.
 
 Review the hashes before transfer:
@@ -355,244 +360,23 @@ This can be run on a controlled workstation or build agent:
 
 ## 7. Configure LTRTool
 
-Copy one example from `config/` and replace all placeholder values. The shared
-`Common` model remains the configuration implementation for this package.
+1. Copy the [NoSQL example](config/config.nosql.example.json) or
+   [Gremlin example](config/config.gremlin.example.json) to `config/config.json`.
+2. Replace placeholders for the source, Blob storage, and managed identity.
+   The examples target `AzureChinaCloud`; for global Azure, update the cloud
+   setting and endpoint suffixes.
+3. Set `backup.workingDirectory` to a writable path on the worker's data disk.
+   Remove `restore` if not configuring restore yet. The examples enable Blob
+   audit logs; provide a dedicated audit container or disable `logging.blobEnabled`.
+4. If there is no secondary read endpoint, set `ReplicaRequired` to `$false`
+   for the job (or `--replica-required false` for direct CLI).
 
-NoSQL minimum:
-
-```json
-{
-  "cloudName": "AzureChinaCloud",
-  "noSql": {
-    "endpoint": "https://account.documents.azure.cn/",
-    "accountResourceId": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.DocumentDB/databaseAccounts/account",
-    "database": "database",
-    "containers": ["container-a", "container-b"]
-  },
-  "storage": {
-    "blobEndpoint": "https://storage.blob.core.chinacloudapi.cn/",
-    "containers": ["ltr-backups"],
-    "replicaBlobEndpoint": null
-  },
-  "logging": {
-    "localEnabled": true,
-    "localDirectory": ".ltr-logs",
-    "localRetentionDays": 30,
-    "blobEnabled": true,
-    "blobContainer": "ltr-audit-logs",
-    "blobPrefix": "cosmos-ltr/audit",
-    "blobFlushIntervalSeconds": 5,
-    "blobBatchSize": 256
-  },
-  "backup": {
-    "managedIdentityClientId": "00000000-0000-0000-0000-000000000000",
-    "retentionMonths": 13,
-    "workingDirectory": "/mnt/cosmos-ltr",
-    "noSqlChangeFeedMode": "AllVersionsAndDeletes",
-    "resume": {
-      "enabled": true,
-      "stateDirectory": ".ltr-resume",
-      "transferBlockSizeMiB": 32,
-      "leaseDurationSeconds": 60,
-      "staleOperationRetentionDays": 7,
-      "noSqlPageSize": 500,
-      "noSqlMaxPageBytesMiB": 64
-    },
-    "noSqlContainer": "ltr-backups"
-  }
-}
-```
-
-Gremlin uses `gremlin.accountResourceId`, `gremlin.hostname`, `database`, and
-`graphs`. Use `config.gremlin.example.json`.
-
-The examples default to `AzureChinaCloud`. Use `AzureCloud` only when the target
-environment is in global Azure, and replace all endpoint suffixes accordingly.
-
-`backup.workingDirectory` is the worker's local backup staging root, not the Blob
-destination. Use an absolute path on the managed data disk and grant the Runbook
-execution account write access. Both NoSQL and Gremlin use this setting.
-
-Working-directory precedence, highest first:
-
-1. Runbook `WorkingDirectory` / `OptionsJson.WorkingDirectory`, or the direct CLI
-   option `--working-directory`.
-2. The worker process environment variable `COSMOS_LTR_WORKING_DIRECTORY`.
-3. `backup.workingDirectory` in the configuration file.
-4. The existing default: `/var/tmp/cosmos-ltr` through the Runbook, or the OS
-   temporary directory's `cosmos-ltr` subdirectory when running LTRTool directly.
-
-Omitting the setting or setting it to `null` retains the fallback behavior;
-empty or whitespace-only values are rejected.
-
-### 7.1 Backup continuation and independent size controls
-
-`backup.resume` controls backup-side continuation:
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `true` | Keep local/Blob progress across process or VM restarts. When `false`, use a unique one-shot staging prefix, no Blob operation lease/identity marker, and delete the local checkpoint plus one-shot staging on normal failure handling. A process/VM crash can still leave one-shot staging for Blob lifecycle cleanup. |
-| `stateDirectory` | `.ltr-resume` | Safe path relative to `WorkingDirectory`; the effective operation root also includes API/account/backup ID. |
-| `transferBlockSizeMiB` | `32` | Block Blob transfer block size. Valid range: 1-256 MiB. Smaller blocks resume more granularly but add request overhead. |
-| `leaseDurationSeconds` | `60` | Azure Blob operation-lease duration. It must be 15-60 seconds and is renewed automatically while the worker owns the operation. |
-| `staleOperationRetentionDays` | `7` | Retention for abandoned resumable operation markers, committed/uncommitted staging blobs, and matching local checkpoints. Valid range: 1-365 days. |
-| `noSqlPageSize` | `500` | Cosmos DB NoSQL `MaxItemCount` for Feed Range exports and Change Feed `PageSizeHint`. Valid range: 1-1000. |
-| `noSqlMaxPageBytesMiB` | `64` | Target maximum UTF-8 JSON bytes per uncompressed NoSQL checkpoint chunk, valid from 1-1024 MiB. A single document is never split; if it alone exceeds the target, LTRTool writes that record as one oversized chunk and logs a warning. |
-| `gremlinPageSize` | `500` | Number of vertices or edges requested by each `range(skip, skip + pageSize)` traversal. Valid range: 1-1000. |
-| `gremlinMaxPageBytesMiB` | `64` | Target maximum UTF-8 bytes after normalization per Gremlin GZIP checkpoint chunk, valid from 1-1024 MiB. A single normalized record is never split. |
-
-For NoSQL exports, `backup.noSqlChangeFeedMode` selects
-`AllVersionsAndDeletes` (the default) or `LatestVersion`. The default requires
-Continuous Backup and the account-level AVD feature to be enabled, plus a
-positive `--change-feed-catch-up-seconds` value. Configurations that omit this
-setting also use the default; explicitly set `LatestVersion` to continue an
-existing backup created in that mode. Changing modes for an
-existing resumable operation changes the operation fingerprint and requires a
-new `BackupId`; changing it for an already completed monthly set is rejected
-instead of silently returning data from the old mode.
-
-The related byte and count limits operate at different layers:
-
-| Layer | Control | Meaning |
-| --- | --- | --- |
-| NoSQL item | Azure Cosmos DB service limit | One JSON item is limited to 2 MiB. `noSqlPageSize` does not increase or replace this service limit, and LTRTool never splits one item across checkpoint files. |
-| Source query page | `noSqlPageSize` / `gremlinPageSize` | Number of items or graph records requested from Cosmos. The SDK or service can return fewer records than requested; this is not a byte limit. |
-| Local GZIP checkpoint | `noSqlMaxPageBytesMiB` / `gremlinMaxPageBytesMiB` | Target uncompressed UTF-8 JSONL bytes per resumable checkpoint file. Records remain whole; an unusually large single record can exceed the target and is logged. Compressed `.gz` size is normally smaller and is not the control boundary. |
-| Blob transfer | `transferBlockSizeMiB` | Backup: Worker-to-Blob committed/uncommitted block size. Restore: Blob-to-Worker ranged download buffer. It does not change the Cosmos item or source-page limits. |
-| Target writes | `restore.resume.writeConcurrency` | Reserved for future parallel writes. CreateOnly Apply writes sequentially under `restore.maxRuPerSecond`. |
-
-NoSQL splits one SDK response into one or more GZIP checkpoint files at record
-boundaries. The continuation token advances atomically only after every chunk
-from that response has been written and recorded in SQLite. Reducing
-`noSqlPageSize` and `noSqlMaxPageBytesMiB` lowers the amount of source work that
-must be repeated after a crash, at the cost of more requests and more checkpoint
-files. Changing either value for an operation is not compatible with its
-existing checkpoint; use a new backup ID or explicitly remove the stale local
-and Blob staging state.
-
-Backup progress is stored in two layers:
-
-```text
-<WorkingDirectory>/<stateDirectory>/<Api>/<account>/<backupId>/
-  .state/
-    checkpoint.sqlite3
-    operation.lock
-  .pages/
-  metadata/
-  data/
-  changefeed/
-```
-
-`checkpoint.sqlite3` holds source continuation, completed local-file checksums,
-item/RU counts, Gremlin page offsets and label counts. It is protected by a
-process-exclusive `operation.lock`. The Blob side stores resumable identity
-under `.leases/cosmos-ltr/.../operation.json`, a `STAGING` marker, and uncommitted
-Block Blob blocks under the deterministic `.staging` prefix. Azure expires
-uncommitted blocks after seven days; an expired upload is simply restaged by
-block from the unchanged local file.
-
-After staging is verified, publication uses an Azure Storage server-side copy
-within the same container. The copy pins the staging ETag and checks the final
-copy status, size, and upload hash metadata before publishing `COMPLETED`.
-Retry can reuse a finished copy or wait for a pending copy from the same
-staging path; the worker does not send the file bytes again. This uses the
-existing managed identity and does not require public access, keys, or a SAS.
-
-Failed backup attempts retain local pages and Blob progress for the next run
-with the same account, backup ID, selected resources, cloud and Storage target.
-The operation fingerprint is checked before reuse. Changing the target or
-resource selection requires a new backup ID. Completed backups delete the
-local operation root and release/delete the Blob operation marker; completed
-Recovery Set blobs remain immutable.
-
-At startup, LTRTool scans the account's `.leases/cosmos-ltr/.../operation.json`
-markers. Operations older than `staleOperationRetentionDays` are eligible for
-cleanup, but cleanup is allowed only after acquiring the operation Blob lease.
-An active lease is skipped. With the lease held, LTRTool acquires the local
-`operation.lock`, verifies the SQLite operation fingerprint and start time,
-then deletes the local checkpoint and the fixed `.staging` prefix, including
-committed and uncommitted Block Blob state. A locked or corrupt local checkpoint
-is retained and logged; the remote marker is also retained for a later retry.
-
-If another worker cleaned the Blob marker/staging first, the old local
-checkpoint can remain on its original worker. When that worker next acquires a
-fresh operation for the same fingerprint, LTRTool recognizes the expired local
-start time and replaces the checkpoint before source export continues. A
-completed Recovery Set also triggers an idempotent cleanup of residual staging
-and operation-marker data.
-
-To resume, rerun the same export/start command after fixing the failure. Keep
-the same `BackupId`; the default month-derived ID is suitable within the same
-month, while operators resuming after a month boundary should have set an
-explicit `BackupId` when the operation started. Do not rename the local
-operation directory or manually edit `checkpoint.sqlite3`.
-
-Set `replicaBlobEndpoint` only when the Storage account supports read access to
-secondary (`RAGRS` or `RAGZRS`) and the worker can resolve/access the secondary
-endpoint through private DNS/private endpoint. Set `ReplicaRequired` to `false`
-for LRS, ZRS, or GRS where the secondary read endpoint is not available.
-
-Do not put keys, Storage SAS tokens, or connection strings in the configuration.
-The tool uses Microsoft Entra managed identity. Gremlin export obtains the
-read-only key through ARM `readonlykeys` and keeps it in process memory.
-For an existing deployment, grant the new read-only role before upgrading;
-review and revoke the old `listKeys` assignment if it was only used for export.
-
-### 7.2 Local and Blob audit logs
-
-Audit logging is enabled independently from the `backup`/`restore` operation:
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `logging.localEnabled` | `true` | Write one JSONL file for every tool run below the selected working directory. |
-| `logging.localDirectory` | `.ltr-logs` | Safe path relative to backup/restore `workingDirectory`. |
-| `logging.localRetentionDays` | `30` | Delete only old matching `ltr-*.jsonl` files from that local directory at startup. |
-| `logging.blobEnabled` | `false` | Enable audit upload. The supplied examples enable it; existing configurations without `logging` remain compatible with local-only audit files. |
-| `logging.blobContainer` | none | Required pre-created dedicated Blob container when Blob logging is enabled. Keep it separate from Recovery Set data. |
-| `logging.blobPrefix` | `cosmos-ltr/audit` | Safe relative prefix for audit blobs. |
-| `logging.blobFlushIntervalSeconds` | `5` | Maximum normal idle interval before queued audit events are appended. |
-| `logging.blobBatchSize` | `256` | Maximum events per Append Blob batch. |
-
-The default minimum log level is `Verbose` ("detailed") for direct commands and
-the Automation Runbook. Override it with `--log-level`, the
-`COSMOS_LTR_LOG_LEVEL` environment variable, the Runbook `LogLevel` parameter,
-or `Start-CosmosBackup.ps1 -LogLevel`.
-
-Local files use:
-
-```text
-<workingDirectory>/.ltr-logs/ltr-<operation>-<UTC timestamp>-<runId>.jsonl
-```
-
-Blob files use:
-
-```text
-cosmos-ltr/audit/<cloud>/<yyyy>/<MM>/<dd>/<operation>/
-  ltr-<operation>-<UTC timestamp>-<runId>.jsonl
-```
-
-Each line is a self-contained compact JSON event. The event contains timestamps,
-levels, operation/run IDs, stages, resource names, counts, hashes, request
-charges, and exception details; source item/edge payloads, managed identity
-tokens, account keys, SAS tokens, and connection strings are not intentionally
-written. Treat local logs and the audit container as restricted operational
-records.
-
-Blob batches are appended with an expected append-position condition to avoid
-duplicate blocks after an ambiguous response. At normal process exit, LTRTool
-flushes all queued events and seals the Append Blob so it cannot be appended to
-again. A local-file, Blob upload, or seal failure is surfaced as exit code `1`;
-it is not downgraded to a success-shaped audit fallback. A hard VM/process
-termination can still interrupt the final remote flush, so retain the local
-audit file and monitor failed Automation jobs. Configure the audit container's
-Blob lifecycle/immutability policy separately according to the compliance
-retention requirement.
-
-The Hybrid Worker identity requires `Storage Blob Data Contributor` only on the
-configured audit container. The restore managed identity needs the same data
-action at that container scope. Use a private endpoint and keep public network
-access disabled.
-
+See the [configuration reference](doc/config.md) for all fields, defaults,
+configuration precedence, and how to enable the default NoSQL Change Feed mode.
+Do not put account keys, SAS tokens, or connection strings in the configuration.
+For an existing Gremlin deployment, grant the read-only export role before
+upgrading; review and revoke the old `listKeys` assignment if it was only used
+for export.
 
 ## 8. Install on the Linux Hybrid Worker
 
@@ -741,45 +525,25 @@ cosmos-ltr/<account>/<yyyy-mm>/
   status/COMPLETED
 ```
 
-Each schema-v2 vertex record contains `schemaVersion`, `type`, `id`, `label`,
-`partitionKey`, and the complete wire-format `properties` object. Each edge
-record contains `schemaVersion`, `type`, `id`, `label`, `properties`, and
-explicit `outVertex`/`inVertex` objects. Each endpoint carries its own `id`,
-`label`, and `partitionKey`; endpoint ambiguity is not reconstructed from an
-ID alone.
-
-The Gremlin exporter requests at most 500 vertices or edges per traversal page,
-normalizes and writes each page to a separate GZIP part, then requests the next
-page. It does not retain the full graph in process memory. The manifest records
-total vertex/edge counts and per-label counts.
+Gremlin exports vertices and edges separately. Edge records carry
+partition-qualified endpoint identities, and the manifest records vertex,
+edge, and per-label counts.
 
 Repeat execution in the same month verifies and reuses the existing `COMPLETED`
 Recovery Set. It does not overwrite it.
 
-### 11.1 Gremlin monthly PITR workflow status
+### 11.1 Gremlin source and PITR
 
-The current export implementation is not yet the complete temporary-account
-PITR workflow from the design brief:
+LTRTool reads the configured Gremlin account directly; it does not select a
+PITR time or create, isolate, verify, or delete a temporary account. If you
+prepare an account with native PITR, configure that account as the source and
+keep the graph static throughout export and retries. A live-source Gremlin
+export is not a guaranteed point-in-time snapshot.
 
-| Design requirement | Current implementation |
-| --- | --- |
-| Monthly `T` and validate that `T` is restorable | Not implemented. |
-| Restore native PITR to a temporary Gremlin account at `T` | Not implemented. The exporter reads the configured account directly. |
-| Isolate the temporary account and freeze the dataset | Operator responsibility; no orchestration or account-isolation proof is generated. |
-| Export account/database/graph metadata | Implemented. |
-| Paged compressed vertex export | Implemented in schema v2 as 500-row GZIP parts. |
-| Parallel export by partition/range | Not implemented; v2 pages are currently exported sequentially. |
-| Paged edge export with complete endpoints | Implemented in schema v2 with `outVertex`/`inVertex` identities and partition keys. |
-| Manifest/checksums and vertex/edge label counts | Implemented. |
-| Graph-integrity and critical traversal validation | Local graph integrity is checked before upload and again during restore planning. A separate `graph-integrity.json` report and critical traversal comparisons are not implemented. |
-| Region B validation | Implemented as RA-GRS/RA-GZRS read-endpoint verification, not an explicit secondary-copy operation managed by this tool. |
-| Delete temporary PITR account after Region B validation | Not implemented. |
-| 13-month retention | Implemented for completed primary Recovery Sets. |
-
-Because the PITR temporary-account stage is absent, v2 pagination is bounded and
-recoverable, but a live source account does not provide a fixed monthly snapshot
-or transactional graph cut. Do not describe the resulting set as a guaranteed
-point-in-time Gremlin recovery point until that orchestration exists.
+The archive path and retention use the configured source account name. When
+using different temporary account names, manage retention across those account
+prefixes separately. Local graph integrity is checked before upload, including
+for an externally prepared PITR source.
 
 ## 12. Verify Recovery Sets
 
@@ -827,168 +591,40 @@ source production workload is not affected.
 
 ## 14. 429 and throttling behavior
 
-NoSQL export, Gremlin export, and restore target preflight share the same RU
-throttle. It starts with a one-second burst allowance and accounts for each
-response's full RU charge, including charges larger than that allowance.
-Concurrent waiters reserve distinct budget. Canceling a wait does not refund RU
-already consumed by its response.
+The RU budget paces the client after responses; it is not an instantaneous
+server-side cap. Start conservatively and lower `MaxRuPerSecond` or
+`Parallelism` if the source workload sees 429s or degraded latency. NoSQL
+uses the SDK retry policy, Gremlin retries transient reads, and ARM metadata
+reads retry 429 and transient 5xx. `Retry-After` is honored when available.
 
-The throttle paces progress after responses; it is not a hard server-side
-instantaneous RU cap. Waits emit structured Debug events with request charge,
-RU/s budget, and planned delay; canceled waits emit Information events.
-Responses that need no delay do not produce throttle events.
+With backup resume enabled, retry a failed operation with the same source,
+resources, destination, backup ID, month, and paging settings. Do not edit or
+rename the checkpoint files. If a NoSQL task already has data but lacks its
+original start binding, or loses a full-scan baseline after a range has
+sealed, start a fresh operation with a new backup ID. Gremlin resume requires
+a static source graph. See the [backup settings](doc/config.md#backup-settings)
+and [backup job overrides](doc/config.md#backup-job-overrides).
 
-NoSQL export:
-
-- Uses low-priority queries.
-- Shares the configured parallelism and RU token bucket between full-scan
-  pages and Change Feed reads.
-- Honors the Cosmos SDK 429 retry policy and SDK `Retry-After` handling.
-- Persists Feed Range continuation tokens after each GZIP page.
-- Uses configured `noSqlPageSize` and splits one SDK response at
-  `noSqlMaxPageBytesMiB` record boundaries.
-- Reuses verified page files and atomically concatenates them into the final
-  range part after the last page has completed.
-- Persists Change Feed start and end continuation tokens separately from local
-  page files.
-- Persists an independent per-Feed-Range start binding before full export.
-  Resuming requires the same mode, Feed Range, and original start token; the
-  tool never substitutes `Now` once bound or once dependent export progress exists.
-- Accepts catch-up pages appended after initialization without changing the
-  original start. Completed delta reuse verifies its persisted position against
-  the binding; verified completed deltas do not require temporary page files.
-- Uses `backup.noSqlChangeFeedMode`; AVD pages validate and retain each raw
-  create/replace/delete envelope, including delete identity metadata.
-- Reuses the restore-side local inspector before publishing to validate full
-  record identities, replay create/replace/delete identities, and verify delta
-  counts against the recorded Change Feed positions.
-
-For each NoSQL container, LTRTool collects Change Feed pages while full scans
-are running. An HTTP 304 during the scan saves progress and pauses only that
-range for five seconds before polling again. It does not seal the range. When
-all of the container's full scans finish, the tool stops the scan-time pollers
-and starts final catch-up from each range's last durable cursor. Only an HTTP
-304 in this final phase seals a range, and export waits for every range to seal.
-If either the full scan or the collector fails, the other is canceled and
-durable progress is retained when resume is enabled.
-
-`--change-feed-catch-up-seconds` (runbook `ChangeFeedCatchUpSeconds`, default
-300) provides separate per-range budgets for Change Feed initialization before
-the full scan and final catch-up after it. Both apply their deadlines to SDK
-reads, RU waits, and page processing. Scan-time polling is not charged to the
-final catch-up deadline. If either deadline expires, the export fails without
-publishing, and its log reports the affected range and last checkpointed
-progress. With resume enabled, retry with the same backup ID and month to
-continue from the last verified cursor. Caller cancellation is reported
-separately. A value of `0` disables Change Feed only in `LatestVersion`.
-
-Generated NoSQL container metadata sets `sampleQueryValidationMode` to
-`LiveSourceObservation`; this is not a configuration option. Its sample-query
-`passed` field records only whether the live source's empty/nonempty state
-matches the full-export baseline. A mismatch is retained and logged as a warning,
-not treated as proof that the backup is invalid. The manifest explicitly records
-this distinction in its validation warnings. Source-query failures still fail
-the operation, and local identity/delete replay must pass before any Blob
-publication. Legacy samples without this metadata and Gremlin samples retain
-their existing blocking behavior. The schema-v2 manifest shape is unchanged.
-
-Resume compatibility is intentionally strict: an unfinished export from an
-older tool version that already has data/catch-up progress but lacks the
-independent start binding must use a new backup ID. The tool reports the reason
-without deleting its baseline or replacing its cursor. Initialization can
-restart only before binding and before any dependent data progress. Completed
-Recovery Sets and their schema-v2 readers are unaffected. Resume logs identify
-the database, container, range, and rejection reason, never continuation tokens.
-Once a range has sealed, all of the container's full-scan baselines must be
-reusable from verified results or reconstructible from verified, complete
-pages. A new scan cannot be paired with an earlier seal; use a new backup ID
-if a baseline is lost.
-
-Gremlin export:
-
-- Reads request charge from status attributes.
-- Applies the same token bucket.
-- Retries transient/429 responses with `Retry-After` when valid and exponential
-  backoff otherwise.
-- Uses configurable `range` pages bounded by `gremlinPageSize`.
-- Uses configured `gremlinPageSize` and `gremlinMaxPageBytesMiB`; one traversal
-  response can produce multiple normalized GZIP checkpoint parts.
-- Extracts both edge endpoints with labels and partition keys.
-- Resumes only verified compressed parts. The SQLite checkpoint records the next
-  offset and label totals. Missing cursors, noncontiguous parts or disagreed
-  counts restart only that graph stream rather than appending to orphan parts.
-  Resume requires a static source graph. The local restart tests compare
-  recovered records with an uninterrupted export; they do not prove that the
-  service returns offsets in the same order on a particular Azure account.
-- Before uploading backup files, streams the local vertex and edge parts through
-  the same disk-backed identity index used by restore planning. Duplicate
-  identities, missing or mismatched edge endpoints, invalid records, and count
-  or label-total discrepancies block publication. This also applies to exports
-  from an operator-prepared PITR account. It checks the artifact without reading
-  the source again; it does not prove that the export contains every source
-  record or that the source represents a fixed point in time.
-
-ARM metadata reads:
-
-- Retry 429 and transient 5xx responses.
-- Honor `Retry-After` when present.
+Staged files are verified and published using same-container server-side
+copy. Only a verified set gets `status/COMPLETED`. A failed attempt can retain
+local pages and Blob progress when resume is enabled.
 
 ### 14.1 NoSQL deletes and Change Feed mode
 
-LTRTool supports both NoSQL Change Feed modes. The default is
-`AllVersionsAndDeletes`, which captures create, replace, and delete events.
-`LatestVersion` must be selected explicitly; it records create/update changes
-but omits deletes and may collapse intermediate versions. The default
-configuration is:
+The default `AllVersionsAndDeletes` captures deletes. `LatestVersion` does
+not. For account prerequisites and how to select a mode, see
+[NoSQL Change Feed mode](doc/config.md#nosql-change-feed-mode).
 
-```json
-{
-  "backup": {
-    "noSqlChangeFeedMode": "AllVersionsAndDeletes"
-  }
-}
-```
+Change Feed is collected while the full scans run. An HTTP 304 during the
+scan pauses polling for five seconds without sealing the range. When all
+ranges in a container have finished scanning, the tool starts final catch-up
+from their durable cursors. The export waits for each range to seal, and an
+initialization or catch-up timeout blocks publication.
 
-Before using `AllVersionsAndDeletes`:
-
-1. Select an Azure Cosmos DB for NoSQL account. This mode isn't available for
-   Gremlin, MongoDB, Cassandra, Table, or PostgreSQL accounts.
-2. Migrate the account to Continuous Backup in the **Point in time restore** /
-   **Backup & Restore** blade, choosing `Continuous7Days`,
-   `Continuous30Days`, or `Continuous35Days`. Migration from periodic backup to
-   continuous backup is one-way and affects cost/retention.
-3. Wait for migration to finish. With Azure CLI in Azure China:
-
-   ```bash
-   az cloud set --name AzureChinaCloud
-   az cosmosdb update \
-     --resource-group <resource-group> \
-     --name <nosql-account> \
-     --backup-policy-type Continuous \
-     --continuous-tier Continuous30Days
-   ```
-
-4. Open the account's **Features** page and enable **All versions and deletes
-   change feed mode**. Activation can take up to 30 minutes, and the account
-   should not be changed during that period. The capability can also be set by
-   the supported preview REST API property
-   `properties.enableAllVersionsAndDeletesChangeFeed=true`; use the current
-   Azure China ARM endpoint and a supported preview API version.
-5. Verify the account is in Continuous mode and the feature shows enabled before
-   running LTRTool with `AllVersionsAndDeletes`.
-
-AVD retains changes only inside the selected continuous-backup window and
-cannot start from the beginning or an arbitrary past timestamp. It must start
-from `Now` or a valid continuation token. Accounts that have ever merged a
-partition or currently have partition merge enabled are unsupported for this
-mode. Delete events include identity and
-operation metadata, not the previous item value. LTRTool's backup/checksum format
-preserves the raw AVD `current`/`metadata` envelope in each sealed Change Feed
-file. The manifest records the per-container mode, and restore planning rejects
-malformed or unsupported operation envelopes. For AVD input, the restore planner
-replays create, replace, and delete identities in order. `Apply` materializes
-the final documents locally and creates only those documents in the empty
-target; it never sends Cosmos `DeleteItem` calls.
+For new NoSQL backups, a live-sample presence mismatch is a warning, not a
+substitute for local replay validation. Source-query failures still fail the
+operation. With AVD, `CreateOnly Apply` creates the final documents after
+local replay; it never sends `DeleteItem` to the target.
 
 ### 14.2 NoSQL backup consistency
 
@@ -1015,10 +651,7 @@ finalization; neither is a recovery point.
 
 If a common time `T` is required, export from a separately verified fixed-time
 source, such as a frozen, isolated account restored with native PITR where
-supported. LTRTool does not create or verify that source. This metadata addition
-does not change the schema version, and older schema-v2 backups without it
-remain readable. Restore planning continues to derive its warnings from the
-recorded Change Feed modes and positions.
+supported. LTRTool does not create or verify that source.
 
 ## 15. Operational controls
 
@@ -1059,28 +692,9 @@ restore Automation Runbook.
 
 ### 17.1 Configuration
 
-Backup and restore use the same `config.json`. Copy
-`config/config.nosql.example.json` or `config/config.gremlin.example.json`, keep
-the appropriate `backup` section, and replace every placeholder under
-`restore`. Set the restore managed identity client ID to `null` to use the
-normal credential chain without selecting a user-assigned identity.
-
-Restore settings are nested under the root `restore` property:
-
-| Setting | Meaning |
-| --- | --- |
-| `source.blobEndpoint`, `source.container` | Read-only access to the existing backup Blob container. |
-| `source.account`, `source.month` | Select `cosmos-ltr/<account>/<yyyy-mm>/`; the completed manifest determines the API. |
-| `target.accountResourceId`, `target.database` | Existing target account and database in the same Azure cloud. This stage requires a different account from the source. |
-| `target.containers` | Explicit source-to-target container or graph mappings. Ambiguous source names across databases are blocked. |
-| `writeMode` | `CreateOnly` requires an empty target and is the only mode accepted by Apply. `Upsert` permits planning a nonempty target; it does not execute writes or simulate every item conflict. |
-| `workingDirectory` | Local restore cache, disk-backed identity index, and JSON reports. Defaults to `cosmos-ltr-restore` under the OS temporary directory. |
-| `maxRuPerSecond` | Budget for target preflight, Apply writes, and readback using the shared request-charge throttle. |
-| `resume.enabled` | Reserved. Restore does not persist reusable download or write checkpoints. |
-| `resume.stateDirectory` | Reserved safe path relative to `workingDirectory`. Each run uses a unique directory. |
-| `resume.transferBlockSizeMiB` | Blob range-download buffer used while the selected Recovery Set is downloaded. Valid range: 1-256 MiB; default `32`. |
-| `resume.leaseDurationSeconds` | Reserved operation-lease duration for a future resumable restore. Valid range: 15-60 seconds; default `60`. |
-| `resume.writeConcurrency` | Reserved Worker-to-Cosmos request concurrency. Valid range: 1-64; default `4`. Apply creates records sequentially. |
+Backup and restore use the same `config.json`. Fill in the
+[restore settings](doc/config.md#restore-settings) with the completed Blob
+backup, the identity, and the source-to-target mappings.
 
 Target databases and containers/graphs must already exist. Planning checks
 partition-key paths/kind/version, unique-key policy, and default TTL; indexing
@@ -1196,16 +810,6 @@ restore decision report, not a runtime-log sink.
 3. Keep the plan and Apply report separate from the backup's checksum report.
    Record the Azure cloud, SDK version, and drill results. Dispose of the test
    target using its own approved cleanup procedure.
-
-Local regression checks (no Azure resources are contacted):
-
-```powershell
-Set-Location .\tool\source
-dotnet test .\LTRTool.Tests\LTRTool.Tests.csproj --configuration Release
-```
-
-The existing `tests/WorkingDirectory.Tests.ps1` checks can also be run with
-Pester after building Release; they require PowerShell 7.6 to load .NET 10 assemblies.
 
 ## 18. Not included
 

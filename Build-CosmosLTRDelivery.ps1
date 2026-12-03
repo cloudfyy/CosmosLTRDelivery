@@ -154,31 +154,19 @@ foreach ($relative in @(
     Copy-Item -LiteralPath $source -Destination $target -Force
 }
 foreach ($relative in @(
-    'config.nosql.example.json'
-    'config.gremlin.example.json'
+    'config\config.nosql.example.json'
+    'config\config.gremlin.example.json'
+    'rbac\Grant-CosmosLTRPermissions.ps1'
+    'worker\Install-CosmosLTRTool.sh'
+    'doc\config.md'
+    'doc\DEVELOPMENT.md'
+    'doc\TODO.md'
+    'README.md'
 )) {
-    $target = Join-Path $outputPath 'config'
-    $null = New-Item -ItemType Directory -Path $target -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "config\$relative") `
-        -Destination (Join-Path $target $relative) -Force
+    $target = Join-Path $outputPath $relative
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination $target -Force
 }
-foreach ($item in @(
-    @{
-        Source = 'rbac\Grant-CosmosLTRPermissions.ps1'
-        Destination = 'rbac'
-    },
-    @{
-        Source = 'worker\Install-CosmosLTRTool.sh'
-        Destination = 'worker'
-    }
-)) {
-    $target = Join-Path $outputPath $item.Destination
-    $null = New-Item -ItemType Directory -Path $target -Force
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $item.Source) `
-        -Destination (Join-Path $target (Split-Path -Leaf $item.Source)) -Force
-}
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') `
-    -Destination (Join-Path $outputPath 'README.md') -Force
 
 Remove-GeneratedPackageArtifacts -Path $outputPath
 Assert-SourceOnlyPackage -Path $outputPath
