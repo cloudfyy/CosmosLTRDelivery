@@ -152,7 +152,7 @@ public sealed class GremlinRecoveryFormatTests
         var root = Path.Combine(Path.GetTempPath(), $"gremlin-page-tests-{Guid.NewGuid():N}");
         using var logger = new LoggerConfiguration().CreateLogger();
         var exporter = new GremlinPagedExporter(
-            new GremlinQueryExecutor(new RequestChargeThrottle(10_000), logger), logger);
+            new GremlinQueryExecutor(new RequestChargeThrottle(10_000, logger), logger), logger);
         var offsets = new List<int>();
         var rows = new[]
         {
@@ -220,7 +220,7 @@ public sealed class GremlinRecoveryFormatTests
             Encoding.UTF8.GetByteCount(line + Environment.NewLine));
         var exporter = new GremlinPagedExporter(
             new GremlinQueryExecutor(
-                new RequestChargeThrottle(10_000), logger),
+                new RequestChargeThrottle(10_000, logger), logger),
             logger,
             new LtrResumeSettings(
                 GremlinPageSize: 2,

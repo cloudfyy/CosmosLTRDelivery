@@ -30,7 +30,7 @@ public sealed class RestoreTargetReader : IRestoreTargetReader, IDisposable
         this.logger = logger.ForContext<RestoreTargetReader>().ForContext("stage", "targetPreflight");
         arm = new ArmThroughputMetadataService(cloud, credential, this.logger);
         metadata = new CosmosMetadataService(arm, this.logger);
-        throttle = new RequestChargeThrottle(maxRuPerSecond);
+        throttle = new RequestChargeThrottle(maxRuPerSecond, this.logger);
         queries = new GremlinQueryExecutor(throttle, this.logger);
     }
 

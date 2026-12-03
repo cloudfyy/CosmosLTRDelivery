@@ -143,7 +143,7 @@ public sealed class BackupResumeTests
                 root, Resume(), descriptor, logger);
             var exporterResume = Resume() with { GremlinPageSize = 2 };
             var exporter = new GremlinPagedExporter(
-                new GremlinQueryExecutor(new RequestChargeThrottle(10_000), logger),
+                new GremlinQueryExecutor(new RequestChargeThrottle(10_000, logger), logger),
                 logger,
                 exporterResume);
             try

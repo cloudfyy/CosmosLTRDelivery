@@ -818,6 +818,17 @@ source production workload is not affected.
 
 ## 14. 429 and throttling behavior
 
+NoSQL export, Gremlin export, and restore target preflight share the same RU
+throttle. It starts with a one-second burst allowance and accounts for each
+response's full RU charge, including charges larger than that allowance.
+Concurrent waiters reserve distinct budget. Canceling a wait does not refund RU
+already consumed by its response.
+
+The throttle paces progress after responses; it is not a hard server-side
+instantaneous RU cap. Waits emit structured Debug events with request charge,
+RU/s budget, and planned delay; canceled waits emit Information events.
+Responses that need no delay do not produce throttle events.
+
 NoSQL export:
 
 - Uses low-priority queries.

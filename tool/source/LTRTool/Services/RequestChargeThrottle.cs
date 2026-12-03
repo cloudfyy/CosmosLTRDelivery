@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using Serilog;
 
 namespace CosmosLab.LTRTool;
 
@@ -6,18 +6,26 @@ public sealed class RequestChargeThrottle
 {
     private readonly double maxRuPerSecond;
     private readonly SemaphoreSlim gate = new(1, 1);
-    private readonly Stopwatch clock = Stopwatch.StartNew();
+    private readonly ILogger logger;
+    private readonly TimeProvider timeProvider;
     private double available;
-    private double lastTimestamp;
+    private long lastTimestamp;
 
-    public RequestChargeThrottle(double maxRuPerSecond)
+    public RequestChargeThrottle(
+        double maxRuPerSecond,
+        ILogger logger,
+        TimeProvider? timeProvider = null)
     {
         if (!double.IsFinite(maxRuPerSecond) || maxRuPerSecond <= 0)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(maxRuPerSecond), "The export RU cap must be positive.");
         }
+        ArgumentNullException.ThrowIfNull(logger);
         this.maxRuPerSecond = maxRuPerSecond;
+        this.logger = logger.ForContext<RequestChargeThrottle>();
+        this.timeProvider = timeProvider ?? TimeProvider.System;
+        lastTimestamp = this.timeProvider.GetTimestamp();
         available = maxRuPerSecond;
     }
 
@@ -25,38 +33,63 @@ public sealed class RequestChargeThrottle
         double requestCharge,
         CancellationToken cancellationToken)
     {
-        if (!double.IsFinite(requestCharge) || requestCharge <= 0)
+        if (!double.IsFinite(requestCharge) || requestCharge < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(requestCharge), "The request charge must be finite and nonnegative.");
+        }
+        if (requestCharge == 0)
         {
             return new TokenBucketLease(requestCharge, 0);
         }
 
-        var required = Math.Min(requestCharge, maxRuPerSecond);
-        var totalDelay = TimeSpan.Zero;
-        while (true)
+        TimeSpan delay;
+        await gate.WaitAsync(cancellationToken);
+        try
         {
-            TimeSpan delay;
-            await gate.WaitAsync(cancellationToken);
+            var now = timeProvider.GetTimestamp();
+            var elapsed = timeProvider.GetElapsedTime(lastTimestamp, now).TotalSeconds;
+            var balance = Math.Min(
+                maxRuPerSecond, available + elapsed * maxRuPerSecond) - requestCharge;
+            var delayMilliseconds = Math.Ceiling(
+                Math.Max(0, -balance / maxRuPerSecond * 1000));
+            if (!double.IsFinite(delayMilliseconds) ||
+                delayMilliseconds > uint.MaxValue - 1)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(requestCharge),
+                    "The accumulated request charge exceeds the supported throttle wait.");
+            }
+            delay = TimeSpan.FromMilliseconds(delayMilliseconds);
+            // Responses have already consumed RU, so canceled waits must not refund reservations.
+            available = balance;
+            lastTimestamp = now;
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        if (delay > TimeSpan.Zero)
+        {
+            logger.Debug(
+                "RU throttle wait scheduled. RequestCharge={RequestCharge} " +
+                "MaxRuPerSecond={MaxRuPerSecond} DelayMilliseconds={DelayMilliseconds}",
+                requestCharge, maxRuPerSecond, delay.TotalMilliseconds);
             try
             {
-                var now = clock.Elapsed.TotalSeconds;
-                var elapsed = Math.Max(0, now - lastTimestamp);
-                available = Math.Min(maxRuPerSecond, available + elapsed * maxRuPerSecond);
-                lastTimestamp = now;
-                if (available >= required)
-                {
-                    available -= required;
-                    return new TokenBucketLease(requestCharge, totalDelay.TotalMilliseconds);
-                }
-                var missing = required - available;
-                delay = TimeSpan.FromSeconds(Math.Max(0.001, missing / maxRuPerSecond));
-                available = 0;
-                totalDelay += delay;
+                await Task.Delay(delay, timeProvider, cancellationToken);
             }
-            finally
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                gate.Release();
+                logger.Information(
+                    "RU throttle wait canceled; consumed RU remains charged. " +
+                    "RequestCharge={RequestCharge} MaxRuPerSecond={MaxRuPerSecond} " +
+                    "DelayMilliseconds={DelayMilliseconds}",
+                    requestCharge, maxRuPerSecond, delay.TotalMilliseconds);
+                throw;
             }
-            await Task.Delay(delay, cancellationToken);
         }
+        return new TokenBucketLease(requestCharge, delay.TotalMilliseconds);
     }
 }

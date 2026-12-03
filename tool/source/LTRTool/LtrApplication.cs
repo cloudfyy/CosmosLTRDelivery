@@ -35,7 +35,7 @@ public sealed class LtrApplication : IAsyncDisposable
                 "AllVersionsAndDeletes requires a positive " +
                 "--change-feed-catch-up-seconds value.");
         }
-        var throttle = new RequestChargeThrottle(options.MaxRuPerSecond);
+        var throttle = new RequestChargeThrottle(options.MaxRuPerSecond, logger);
         var metadata = new CosmosMetadataService(
             new ArmThroughputMetadataService(cloud, credential, logger),
             logger);
