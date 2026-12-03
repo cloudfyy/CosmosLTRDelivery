@@ -180,6 +180,9 @@ Environment equivalents use COSMOS_LTR_* names, for example:
 COSMOS_LTR_ACCOUNT_NAME, COSMOS_LTR_SUBSCRIPTION_ID,
 COSMOS_LTR_RESOURCE_GROUP, COSMOS_LTR_STORAGE_BLOB_ENDPOINT.
 
+For NoSQL, --change-feed-catch-up-seconds sets separate per-range budgets
+for Change Feed initialization and catch-up (default: 300 seconds each).
+
 Working directory precedence: --working-directory,
 COSMOS_LTR_WORKING_DIRECTORY, backup.workingDirectory in --config,
 then the OS temporary directory's cosmos-ltr subdirectory.

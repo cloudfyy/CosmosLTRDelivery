@@ -68,17 +68,19 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
   - Fixed shared checkpoint reset to accept its directory-prefix separator while
     rejecting unsafe prefixes before changing checkpoint records or files.
 
-- [ ] **P1: Bound Change Feed cursor initialization.**
-  - Source: [NoSqlExportService.CaptureChangeFeedStartAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L462).
-  - Initialization currently reads until HTTP 304 without a phase deadline;
-    the existing catch-up deadline applies only to the later sealing phase.
-  - Add a bounded initialization deadline and explicit database/container/range
-    diagnostics. Preserve valid resumable progress on timeout or cancellation.
-  - Verify that a continuously busy range cannot keep initialization running
-    indefinitely or be marked complete after a timeout.
+- [x] **P1: Bound Change Feed cursor initialization.**
+  - Source: [NoSqlExportService.CaptureChangeFeedStartAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L467).
+  - Uses the configured catch-up duration as an independent per-range
+    initialization deadline. Timeout cancels in-flight reads and prevents a
+    late HTTP 304 from completing initialization.
+  - Keeps the most recent durable checkpoint for retry and logs the affected
+    range and persisted progress without tokens. Caller cancellation remains
+    distinct from timeout.
+  - Virtual-clock tests cover continuously busy ranges, late 304 responses,
+    pending reads, and continuation from the last durable page.
 
 - [ ] **P1: Define and record the backup consistency contract.**
-  - Sources: [per-range catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L685)
+  - Sources: [per-range catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L704)
     and [manifest construction](tool/source/LTRTool/Services/RecoverySetFinalizer.cs#L179).
   - Distinguish a live export sealed independently per Feed Range from an
     export of a fixed-point-in-time static source.

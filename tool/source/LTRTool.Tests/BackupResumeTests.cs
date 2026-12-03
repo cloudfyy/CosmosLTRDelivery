@@ -1,6 +1,9 @@
+using System.Net;
 using System.Text.Json;
 using System.Text;
 using CosmosLab.Common;
+using Microsoft.Azure.Cosmos;
+using Microsoft.Extensions.Time.Testing;
 using Serilog;
 using Serilog.Events;
 
@@ -424,6 +427,123 @@ public sealed class BackupResumeTests
         Assert.AreEqual(original, resumed);
         Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
             NoSqlResumeFixture.BindingScope));
+    }
+
+    [TestMethod]
+    [DataRow(HttpStatusCode.OK)]
+    [DataRow(HttpStatusCode.NotModified)]
+    public async Task NoSqlInitializationStopsAtDeadlineAndResumesFromLastDurablePage(
+        HttpStatusCode lateStatus)
+    {
+        var time = new FakeTimeProvider();
+        await using var fixture = new NoSqlResumeFixture(timeProvider: time);
+        var timeout = TimeSpan.FromSeconds(3);
+        var reads = 0;
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => fixture.CaptureStartAsync(
+            continuation =>
+            {
+                Assert.IsNull(continuation);
+                return new TestChangeFeedIterator(_ =>
+                {
+                    if (++reads > 3)
+                    {
+                        throw new InvalidOperationException("Read continued past the initialization deadline.");
+                    }
+                    time.Advance(TimeSpan.FromSeconds(1));
+                    var status = reads == 3 ? lateStatus : HttpStatusCode.OK;
+                    return Task.FromResult(ChangeFeedResponse(status, $"start-page-{reads}"));
+                });
+            },
+            timeout));
+
+        Assert.Contains("db/items range 1 within 3 seconds", error.Message, StringComparison.Ordinal);
+        Assert.AreEqual(3, reads);
+        var saved = await fixture.ReadStartAsync();
+        Assert.IsNotNull(saved);
+        Assert.IsFalse(saved.Complete);
+        Assert.AreEqual("start-page-2", saved.ContinuationToken);
+        Assert.HasCount(2, await fixture.Checkpoints.GetFilesAsync(NoSqlResumeFixture.PagePrefix));
+        Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
+            NoSqlResumeFixture.BindingScope));
+
+        var warning = fixture.Events.Events.Single(item => item.Level == LogEventLevel.Warning);
+        Assert.AreEqual(new ScalarValue("db"), warning.Properties["Database"]);
+        Assert.AreEqual(new ScalarValue("items"), warning.Properties["Container"]);
+        Assert.AreEqual(new ScalarValue(1), warning.Properties["Range"]);
+        Assert.AreEqual(new ScalarValue(3d), warning.Properties["TimeoutSeconds"]);
+        Assert.AreEqual(new ScalarValue(2), warning.Properties["CheckpointChunks"]);
+        Assert.AreEqual(new ScalarValue(2L), warning.Properties["ChangeCount"]);
+        Assert.AreEqual(new ScalarValue(2d), warning.Properties["RequestCharge"]);
+        Assert.IsFalse(warning.RenderMessage().Contains(saved.ContinuationToken, StringComparison.Ordinal));
+
+        var cursor = await fixture.CaptureStartAsync(
+            continuation =>
+            {
+                Assert.AreEqual(saved.ContinuationToken, continuation);
+                return new TestChangeFeedIterator(_ => Task.FromResult(
+                    ChangeFeedResponse(HttpStatusCode.NotModified, "bound-start")));
+            },
+            timeout);
+
+        var binding = await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
+            NoSqlResumeFixture.BindingScope);
+        Assert.IsNotNull(binding);
+        Assert.AreEqual("bound-start", cursor.StartContinuationToken);
+        Assert.AreEqual(cursor.StartContinuationToken, binding.StartContinuationToken);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NoSqlInitializationCancelsPendingReadAndDistinguishesCallerCancellation(
+        bool cancelCaller)
+    {
+        var time = new FakeTimeProvider();
+        await using var fixture = new NoSqlResumeFixture(timeProvider: time);
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
+        var saved = NoSqlResumeFixture.Start(1) with { Complete = false };
+        await fixture.Checkpoints.SetCheckpointAsync(NoSqlResumeFixture.StartScope, saved);
+        using var caller = new CancellationTokenSource();
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(3);
+        var guard = TimeSpan.FromSeconds(5);
+        var running = fixture.CaptureStartAsync(
+            _ => new TestChangeFeedIterator(async token =>
+            {
+                var pendingRead = Task.Delay(Timeout.InfiniteTimeSpan, token);
+                readStarted.SetResult();
+                await pendingRead;
+                throw new InvalidOperationException("The pending read should have been canceled.");
+            }),
+            timeout, caller.Token);
+        try
+        {
+            await readStarted.Task.WaitAsync(guard);
+            if (cancelCaller)
+            {
+                caller.Cancel();
+                await Assert.ThrowsAsync<OperationCanceledException>(() => running.WaitAsync(guard));
+            }
+            else
+            {
+                time.Advance(timeout);
+                var error = await Assert.ThrowsAsync<TimeoutException>(() => running.WaitAsync(guard));
+                Assert.Contains("did not reach HTTP 304", error.Message, StringComparison.Ordinal);
+            }
+
+            Assert.AreEqual(saved, await fixture.ReadStartAsync());
+            Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
+                NoSqlResumeFixture.BindingScope));
+            Assert.AreEqual(!cancelCaller, fixture.Events.Events.Any(item =>
+                item.MessageTemplate.Text.StartsWith(
+                    "Change Feed initialization timed out.", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            caller.Cancel();
+        }
     }
 
     [TestMethod]
@@ -897,6 +1017,29 @@ public sealed class BackupResumeTests
             new LtrBackupSettings().NoSqlChangeFeedMode);
     }
 
+    private static ResponseMessage ChangeFeedResponse(HttpStatusCode status, string continuation)
+    {
+        var response = new ResponseMessage(status);
+        response.Headers.Add("x-ms-continuation", continuation);
+        if (status == HttpStatusCode.OK)
+        {
+            response.Headers.Add("x-ms-request-charge", "1");
+            response.Content = new MemoryStream(
+                Encoding.UTF8.GetBytes("""{"Documents":[{"id":"a"}]}"""),
+                writable: false);
+        }
+        return response;
+    }
+
+    private sealed class TestChangeFeedIterator(
+        Func<CancellationToken, Task<ResponseMessage>> readNext) : FeedIterator
+    {
+        public override bool HasMoreResults => true;
+
+        public override Task<ResponseMessage> ReadNextAsync(
+            CancellationToken cancellationToken = default) => readNext(cancellationToken);
+    }
+
     private sealed class NoSqlResumeFixture : IAsyncDisposable
     {
         public const string StartScope = "nosql:changefeed-start:db:items:00001";
@@ -912,7 +1055,9 @@ public sealed class BackupResumeTests
         public NoSqlExportService Exporter { get; }
         public ChangeFeedCursor Cursor => new(0, "range-json", OriginalStart, 0);
 
-        public NoSqlResumeFixture(NoSqlChangeFeedMode mode = NoSqlChangeFeedMode.LatestVersion)
+        public NoSqlResumeFixture(
+            NoSqlChangeFeedMode mode = NoSqlChangeFeedMode.LatestVersion,
+            TimeProvider? timeProvider = null)
         {
             logger = new LoggerConfiguration().MinimumLevel.Debug()
                 .WriteTo.Sink(Events).CreateLogger();
@@ -928,9 +1073,9 @@ public sealed class BackupResumeTests
             }
             Checkpoints = BackupCheckpointStore.Create(root, Resume(), descriptor, logger);
             Exporter = new NoSqlExportService(
-                new RequestChargeThrottle(10_000, logger),
+                new RequestChargeThrottle(10_000, logger, timeProvider),
                 new CosmosMetadataService(null, logger), Resume(),
-                mode, logger);
+                mode, logger, timeProvider);
         }
 
         public static NoSqlChangeFeedStartCheckpoint Start(int pages = 0) =>
@@ -940,6 +1085,13 @@ public sealed class BackupResumeTests
         public Task<NoSqlChangeFeedStartCheckpoint?> ReadStartAsync() =>
             Exporter.ReadChangeFeedStartCheckpointAsync(
                 Checkpoints, "db", "items", 0, "range-json");
+
+        public Task<ChangeFeedCursor> CaptureStartAsync(
+            Func<string?, FeedIterator> createIterator,
+            TimeSpan timeout,
+            CancellationToken cancellationToken = default) =>
+            Exporter.CaptureChangeFeedStartAsync(
+                Checkpoints, "db", "items", 0, "range-json", timeout, createIterator, cancellationToken);
 
         public async Task BindAsync(NoSqlChangeFeedStartCheckpoint start)
         {

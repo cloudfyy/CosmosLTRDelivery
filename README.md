@@ -854,6 +854,16 @@ NoSQL export:
   record identities, replay create/replace/delete identities, and verify delta
   counts against the recorded Change Feed positions.
 
+`--change-feed-catch-up-seconds` (runbook `ChangeFeedCatchUpSeconds`, default
+300) provides separate per-range budgets for Change Feed initialization before
+the full scan and catch-up after it. Initialization starts its timer after
+checking saved progress and applies the deadline to SDK reads, RU waits, and
+page processing until it accepts HTTP 304. If initialization times out, the
+export fails without publishing, and its log reports the affected range and
+last checkpointed progress. With resume enabled, retry with the same backup ID
+and month to continue from the last verified cursor. Caller cancellation is
+reported separately. A value of `0` disables both stages only in `LatestVersion`.
+
 Generated NoSQL container metadata sets `sampleQueryValidationMode` to
 `LiveSourceObservation`; this is not a configuration option. Its sample-query
 `passed` field records only whether the live source's empty/nonempty state
