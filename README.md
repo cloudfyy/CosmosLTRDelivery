@@ -842,6 +842,12 @@ NoSQL export:
   range part after the last page has completed.
 - Persists Change Feed start and end continuation tokens separately from local
   page files.
+- Persists an independent per-Feed-Range start binding before full export.
+  Resuming requires the same mode, Feed Range, and original start token; the
+  tool never substitutes `Now` once bound or once dependent export progress exists.
+- Accepts catch-up pages appended after initialization without changing the
+  original start. Completed delta reuse verifies its persisted position against
+  the binding; verified completed deltas do not require temporary page files.
 - Uses `backup.noSqlChangeFeedMode`; AVD pages validate and retain each raw
   create/replace/delete envelope, including delete identity metadata.
 - Reuses the restore-side local inspector before publishing to validate full
@@ -857,6 +863,14 @@ this distinction in its validation warnings. Source-query failures still fail
 the operation, and local identity/delete replay must pass before any Blob
 publication. Legacy samples without this metadata and Gremlin samples retain
 their existing blocking behavior. The schema-v2 manifest shape is unchanged.
+
+Resume compatibility is intentionally strict: an unfinished export from an
+older tool version that already has data/catch-up progress but lacks the
+independent start binding must use a new backup ID. The tool reports the reason
+without deleting its baseline or replacing its cursor. Initialization can
+restart only before binding and before any dependent data progress. Completed
+Recovery Sets and their schema-v2 readers are unaffected. Resume logs identify
+the database, container, range, and rejection reason, never continuation tokens.
 
 Gremlin export:
 

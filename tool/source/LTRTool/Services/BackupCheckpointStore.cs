@@ -582,6 +582,8 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         string relativePathPrefix,
         CancellationToken cancellationToken = default)
     {
+        var directory = ResolvePath(
+            relativePathPrefix.EndsWith('/') ? relativePathPrefix[..^1] : relativePathPrefix);
         var paths = (await GetFilesAsync(relativePathPrefix, cancellationToken))
             .Select(file => file.RelativePath).ToArray();
         await gate.WaitAsync(cancellationToken);
@@ -615,7 +617,6 @@ public sealed class BackupCheckpointStore : IAsyncDisposable
         {
             File.Delete(ResolvePath(relativePath));
         }
-        var directory = ResolvePath(relativePathPrefix);
         if (Directory.Exists(directory) &&
             !Directory.EnumerateFileSystemEntries(directory).Any())
         {

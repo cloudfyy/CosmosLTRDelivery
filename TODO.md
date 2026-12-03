@@ -53,20 +53,23 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     duplicate identities, delta count mismatches, temporary-index cleanup,
     structured logs, and strict-reader restore round trips.
 
-- [ ] **P0: Bind Change Feed start checkpoints to their full-export baseline.**
-  - Sources: [start checkpoint recovery](tool/source/LTRTool/Services/NoSqlExportService.cs#L385)
-    and [full-export file reuse](tool/source/LTRTool/Services/NoSqlExportService.cs#L257).
-  - Risk requiring fault-injection verification: an incompatible start
-    checkpoint can be reset to `Now` while old full-export parts remain
-    eligible for reuse. Check whether catch-up guards reject every unsafe case.
-  - Reject continuation or restart all dependent state together if the
-    original start boundary cannot be preserved.
-  - Cover missing/corrupt start pages and checkpoints, completed full-export
-    parts, and incomplete catch-up. Never publish an old baseline paired with
-    a new start boundary that leaves changes uncaptured.
+- [x] **P0: Bind Change Feed start checkpoints to their full-export baseline.**
+  - Sources: [start checkpoint recovery](tool/source/LTRTool/Services/NoSqlExportService.cs#L387)
+    and [full-export file reuse](tool/source/LTRTool/Services/NoSqlExportService.cs#L259).
+  - Added an independent per-range binding before full export. Missing,
+    incompatible, or unreadable starts cannot replace a bound original cursor.
+  - The approved strict policy rejects existing data/catch-up progress without
+    a binding and requires a new backup ID. Completed Recovery Sets are unaffected.
+  - Catch-up page growth preserves the initialization boundary. Page sequence,
+    counters, and completed-delta positions are checked before continuation;
+    verified completed deltas can be reused without temporary pages.
+  - Fault-injection tests cover missing/corrupt starts and pages, legacy progress,
+    orphan/gapped pages, completed-delta mismatches, both modes, and token-free logs.
+  - Fixed shared checkpoint reset to accept its directory-prefix separator while
+    rejecting unsafe prefixes before changing checkpoint records or files.
 
 - [ ] **P1: Bound Change Feed cursor initialization.**
-  - Source: [NoSqlExportService.CaptureChangeFeedStartAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L385).
+  - Source: [NoSqlExportService.CaptureChangeFeedStartAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L462).
   - Initialization currently reads until HTTP 304 without a phase deadline;
     the existing catch-up deadline applies only to the later sealing phase.
   - Add a bounded initialization deadline and explicit database/container/range
@@ -75,7 +78,7 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     indefinitely or be marked complete after a timeout.
 
 - [ ] **P1: Define and record the backup consistency contract.**
-  - Sources: [per-range catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L526)
+  - Sources: [per-range catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L685)
     and [manifest construction](tool/source/LTRTool/Services/RecoverySetFinalizer.cs#L179).
   - Distinguish a live export sealed independently per Feed Range from an
     export of a fixed-point-in-time static source.

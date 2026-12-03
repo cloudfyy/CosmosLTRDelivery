@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text;
 using CosmosLab.Common;
 using Serilog;
+using Serilog.Events;
 
 namespace CosmosLab.LTRTool.Tests;
 
@@ -118,6 +119,311 @@ public sealed class BackupResumeTests
         {
             Delete(root);
         }
+    }
+
+    [TestMethod]
+    [DataRow("data-cursor")]
+    [DataRow("data-page")]
+    [DataRow("data-file")]
+    [DataRow("catch-up")]
+    [DataRow("position")]
+    [DataRow("delta-file")]
+    public async Task NoSqlResumeRejectsProgressWithoutAStartBinding(string progress)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.AddDependentProgressAsync(progress);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.ReadStartAsync());
+
+        Assert.Contains("new backup ID", error.Message, StringComparison.Ordinal);
+        Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
+            NoSqlResumeFixture.BindingScope));
+        var rejected = fixture.Events.Events.Single(item => item.Level == LogEventLevel.Error);
+        Assert.AreEqual(new ScalarValue("db"), rejected.Properties["Database"]);
+        Assert.AreEqual(new ScalarValue("items"), rejected.Properties["Container"]);
+        Assert.AreEqual(new ScalarValue(1), rejected.Properties["Range"]);
+    }
+
+    [TestMethod]
+    public async Task NoSqlLegacyStartCannotBeAdoptedAfterAnEmptyFullExport()
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.Checkpoints.SetCheckpointAsync(
+            NoSqlResumeFixture.StartScope, NoSqlResumeFixture.Start());
+        await fixture.AddDependentProgressAsync("data-cursor");
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.ReadStartAsync());
+
+        Assert.Contains("without an independent", error.Message, StringComparison.Ordinal);
+        var start = await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
+            NoSqlResumeFixture.StartScope);
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, start!.ContinuationToken);
+    }
+
+    [TestMethod]
+    [DataRow("missing")]
+    [DataRow("token")]
+    [DataRow("mode")]
+    [DataRow("incomplete")]
+    [DataRow("binding")]
+    [DataRow("unreadable")]
+    public async Task NoSqlBoundStartCannotBeReplacedAfterCheckpointDamage(string damage)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        var original = NoSqlResumeFixture.Start();
+        await fixture.BindAsync(original);
+        var baseline = await fixture.WriteFileAsync(
+            "data/db/items/part-00001.json.gz", """{"id":"a"}""");
+        switch (damage)
+        {
+            case "missing":
+                await fixture.Checkpoints.ResetAsync(NoSqlResumeFixture.StartScope, ".unused/");
+                break;
+            case "token":
+                await fixture.Checkpoints.SetCheckpointAsync(
+                    NoSqlResumeFixture.StartScope,
+                    original with { ContinuationToken = "replacement-start" });
+                break;
+            case "mode":
+                await fixture.Checkpoints.SetCheckpointAsync(
+                    NoSqlResumeFixture.StartScope,
+                    original with { ChangeFeedMode = "AllVersionsAndDeletes" });
+                break;
+            case "incomplete":
+                await fixture.Checkpoints.SetCheckpointAsync(
+                    NoSqlResumeFixture.StartScope, original with { Complete = false });
+                break;
+            case "binding":
+                await fixture.Checkpoints.SetCheckpointAsync(
+                    NoSqlResumeFixture.BindingScope,
+                    new NoSqlChangeFeedBindingCheckpoint(
+                        2, "LatestVersion", "range-json", "replacement-start"));
+                break;
+            case "unreadable":
+                await fixture.Checkpoints.SetCheckpointAsync(
+                    NoSqlResumeFixture.StartScope, "not-a-start-checkpoint");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(damage));
+        }
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ReadStartAsync());
+
+        Assert.IsNotNull(await fixture.Checkpoints.TryReuseFileAsync(baseline.RelativePath));
+        Assert.IsFalse(string.Join("\n", fixture.Events.Events.Select(item => item.ToString()))
+            .Contains(NoSqlResumeFixture.OriginalStart, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(NoSqlChangeFeedMode.LatestVersion)]
+    [DataRow(NoSqlChangeFeedMode.AllVersionsAndDeletes)]
+    public async Task NoSqlCatchUpPagesDoNotInvalidateTheOriginalStart(NoSqlChangeFeedMode mode)
+    {
+        await using var fixture = new NoSqlResumeFixture(mode);
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
+        var storedMode = mode == NoSqlChangeFeedMode.LatestVersion ? null : mode.ToString();
+        await fixture.BindAsync(NoSqlResumeFixture.Start(1) with { ChangeFeedMode = storedMode });
+        await fixture.AddDependentProgressAsync("data-cursor");
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000002.json.gz", """{"id":"b"}""");
+        var catchUp = new NoSqlChangeFeedCheckpoint(
+            2, 500, 64L * 1024 * 1024, storedMode,
+            NoSqlResumeFixture.OriginalStart, "catch-up-end", 2, 2, 0, false);
+        await fixture.Checkpoints.SetCheckpointAsync(NoSqlResumeFixture.CatchUpScope, catchUp);
+
+        var start = await fixture.ReadStartAsync();
+        var resumed = await fixture.Exporter.ReadChangeFeedCatchUpCheckpointAsync(
+            fixture.Checkpoints, "db", "items", fixture.Cursor);
+
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, start!.ContinuationToken);
+        Assert.AreEqual(1, start.NextPage);
+        Assert.AreEqual(catchUp, resumed);
+        Assert.HasCount(2, await fixture.Checkpoints.GetFilesAsync(NoSqlResumeFixture.PagePrefix));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NoSqlCatchUpRejectsOrphanOrGappedPages(bool hasCursor)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.BindAsync(NoSqlResumeFixture.Start());
+        await fixture.AddDependentProgressAsync("data-cursor");
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000002.json.gz", """{"id":"a"}""");
+        if (hasCursor)
+        {
+            await fixture.Checkpoints.SetCheckpointAsync(
+                NoSqlResumeFixture.CatchUpScope,
+                new NoSqlChangeFeedCheckpoint(
+                    2, 500, 64L * 1024 * 1024, "LatestVersion",
+                    NoSqlResumeFixture.OriginalStart, "end", 1, 1, 0, false));
+        }
+
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.Exporter.ReadChangeFeedCatchUpCheckpointAsync(
+                fixture.Checkpoints, "db", "items", fixture.Cursor));
+
+        var preserved = await fixture.ReadStartAsync();
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, preserved!.ContinuationToken);
+        Assert.HasCount(1, await fixture.Checkpoints.GetFilesAsync(NoSqlResumeFixture.PagePrefix));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NoSqlMissingOrCorruptPagesNeverRebindTheOriginalStart(bool corrupt)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        var page = await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
+        await fixture.BindAsync(NoSqlResumeFixture.Start(1));
+        var baseline = await fixture.WriteFileAsync(
+            "data/db/items/part-00001.json.gz", """{"id":"a"}""");
+        if (corrupt)
+        {
+            await File.WriteAllTextAsync(page.LocalPath, "corrupt");
+        }
+        else
+        {
+            File.Delete(page.LocalPath);
+        }
+
+        var start = await fixture.ReadStartAsync();
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, start!.ContinuationToken);
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.Exporter.ReadChangeFeedCatchUpCheckpointAsync(
+                fixture.Checkpoints, "db", "items", fixture.Cursor));
+
+        Assert.IsNotNull(await fixture.Checkpoints.TryReuseFileAsync(baseline.RelativePath));
+        var preserved = await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
+            NoSqlResumeFixture.StartScope);
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, preserved!.ContinuationToken);
+    }
+
+    [TestMethod]
+    public async Task NoSqlCompletedDeltaCanBeReusedWithoutTemporaryPages()
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        var page = await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
+        await fixture.BindAsync(NoSqlResumeFixture.Start(1));
+        await fixture.AddDependentProgressAsync("data-file");
+        await fixture.WriteFileAsync(
+            "changefeed/db/items/delta-00001.json.gz", """{"id":"a"}""", """{"id":"b"}""");
+        await fixture.Checkpoints.SetCheckpointAsync(
+            NoSqlResumeFixture.PositionScope,
+            new ChangeFeedPosition(
+                "db", "items", "range-json", NoSqlResumeFixture.OriginalStart, "end", 2, 0));
+        File.Delete(page.LocalPath);
+
+        var start = await fixture.ReadStartAsync();
+        var result = await fixture.Exporter.TryReuseChangeFeedAsync(
+            fixture.Checkpoints, "db", "items", fixture.Cursor);
+
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, start!.ContinuationToken);
+        Assert.IsNotNull(result);
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, result.Position.StartContinuationToken);
+        Assert.AreEqual(2L, result.Position.ChangeCount);
+    }
+
+    [TestMethod]
+    [DataRow("missing")]
+    [DataRow("start")]
+    [DataRow("range")]
+    [DataRow("resource")]
+    [DataRow("end")]
+    [DataRow("count")]
+    public async Task NoSqlCompletedDeltaRejectsAnUnpairedPosition(string damage)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.BindAsync(NoSqlResumeFixture.Start());
+        var delta = await fixture.WriteFileAsync(
+            "changefeed/db/items/delta-00001.json.gz", """{"id":"a"}""");
+        var position = new ChangeFeedPosition(
+            "db", "items", "range-json", NoSqlResumeFixture.OriginalStart, "end", 1, 0);
+        position = damage switch
+        {
+            "start" => position with { StartContinuationToken = "different-start" },
+            "range" => position with { FeedRange = "different-range" },
+            "resource" => position with { Database = "different-database" },
+            "end" => position with { EndContinuationToken = "" },
+            "count" => position with { ChangeCount = 2 },
+            "missing" => position,
+            _ => throw new ArgumentOutOfRangeException(nameof(damage))
+        };
+        if (damage != "missing")
+        {
+            await fixture.Checkpoints.SetCheckpointAsync(NoSqlResumeFixture.PositionScope, position);
+        }
+
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.Exporter.TryReuseChangeFeedAsync(
+                fixture.Checkpoints, "db", "items", fixture.Cursor));
+
+        Assert.IsNotNull(await fixture.Checkpoints.TryReuseFileAsync(delta.RelativePath));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NoSqlInitializationCanRestartBeforeAnyDependentProgress(bool hasCheckpoint)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
+        if (hasCheckpoint)
+        {
+            await fixture.Checkpoints.SetCheckpointAsync(
+                NoSqlResumeFixture.StartScope, NoSqlResumeFixture.Start(1) with { SchemaVersion = 1 });
+        }
+
+        Assert.IsNull(await fixture.ReadStartAsync());
+
+        Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
+            NoSqlResumeFixture.StartScope));
+        Assert.HasCount(0, await fixture.Checkpoints.GetFilesAsync(NoSqlResumeFixture.PagePrefix));
+        Assert.IsTrue(fixture.Events.Events.Any(item => item.Level == LogEventLevel.Warning));
+    }
+
+    [TestMethod]
+    [DataRow("../escape/")]
+    [DataRow(".pages//")]
+    [DataRow("/")]
+    [DataRow("")]
+    public async Task UnsafeResetPrefixesDoNotRemoveCheckpointsOrFiles(string prefix)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.BindAsync(NoSqlResumeFixture.Start());
+        var file = await fixture.WriteFileAsync("metadata/account.json", """{"id":"account"}""");
+
+        await Assert.ThrowsAsync<InvalidDataException>(
+            () => fixture.Checkpoints.ResetAsync(NoSqlResumeFixture.StartScope, prefix));
+
+        var start = await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedStartCheckpoint>(
+            NoSqlResumeFixture.StartScope);
+        Assert.IsNotNull(start);
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, start.ContinuationToken);
+        Assert.IsNotNull(await fixture.Checkpoints.TryReuseFileAsync(file.RelativePath));
+    }
+
+    [TestMethod]
+    public async Task NoSqlIncompleteInitializationResumesWithoutCreatingABinding()
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
+        var original = NoSqlResumeFixture.Start(1) with { Complete = false, ChangeFeedMode = null };
+        await fixture.Checkpoints.SetCheckpointAsync(NoSqlResumeFixture.StartScope, original);
+
+        var resumed = await fixture.ReadStartAsync();
+
+        Assert.AreEqual(original, resumed);
+        Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
+            NoSqlResumeFixture.BindingScope));
     }
 
     [TestMethod]
@@ -589,6 +895,114 @@ public sealed class BackupResumeTests
         Assert.AreEqual(
             NoSqlChangeFeedMode.AllVersionsAndDeletes,
             new LtrBackupSettings().NoSqlChangeFeedMode);
+    }
+
+    private sealed class NoSqlResumeFixture : IAsyncDisposable
+    {
+        public const string StartScope = "nosql:changefeed-start:db:items:00001";
+        public const string BindingScope = "nosql:changefeed-binding:db:items:00001";
+        public const string CatchUpScope = "nosql:changefeed:db:items:00001";
+        public const string PositionScope = "nosql:changefeed-position:db:items:00001";
+        public const string PagePrefix = ".pages/changefeed/db/items/range-00001/";
+        public const string OriginalStart = "original-start-do-not-log";
+        private readonly string root = TestRoot();
+        private readonly Serilog.Core.Logger logger;
+        public RecordingLogSink Events { get; } = new();
+        public BackupCheckpointStore Checkpoints { get; }
+        public NoSqlExportService Exporter { get; }
+        public ChangeFeedCursor Cursor => new(0, "range-json", OriginalStart, 0);
+
+        public NoSqlResumeFixture(NoSqlChangeFeedMode mode = NoSqlChangeFeedMode.LatestVersion)
+        {
+            logger = new LoggerConfiguration().MinimumLevel.Debug()
+                .WriteTo.Sink(Events).CreateLogger();
+            var descriptor = Descriptor();
+            if (mode == NoSqlChangeFeedMode.AllVersionsAndDeletes)
+            {
+                descriptor = descriptor with
+                {
+                    SourceCheckpointProfile =
+                        "NoSql|changeFeedMode=AllVersionsAndDeletes|" +
+                        "pageSize=500|maxPageBytes=67108864"
+                };
+            }
+            Checkpoints = BackupCheckpointStore.Create(root, Resume(), descriptor, logger);
+            Exporter = new NoSqlExportService(
+                new RequestChargeThrottle(10_000, logger),
+                new CosmosMetadataService(null, logger), Resume(),
+                mode, logger);
+        }
+
+        public static NoSqlChangeFeedStartCheckpoint Start(int pages = 0) =>
+            new(2, 500, 64L * 1024 * 1024, "LatestVersion",
+                "range-json", OriginalStart, pages, pages, 0, true);
+
+        public Task<NoSqlChangeFeedStartCheckpoint?> ReadStartAsync() =>
+            Exporter.ReadChangeFeedStartCheckpointAsync(
+                Checkpoints, "db", "items", 0, "range-json");
+
+        public async Task BindAsync(NoSqlChangeFeedStartCheckpoint start)
+        {
+            await Checkpoints.SetCheckpointAsync(StartScope, start);
+            Assert.IsNotNull(await ReadStartAsync());
+            Assert.IsNotNull(await Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
+                BindingScope));
+        }
+
+        public async Task<LocalRecoveryFile> WriteFileAsync(string relativePath, params string[] lines)
+        {
+            await GzipJsonLines.WriteAtomicallyAsync(
+                Local(Checkpoints.OperationRoot, relativePath), lines);
+            var file = await FileIntegrity.CreateRecordAsync(
+                relativePath, Checkpoints.OperationRoot, lines.LongLength, 0);
+            await Checkpoints.RecordFileAsync(file);
+            return file;
+        }
+
+        public async Task AddDependentProgressAsync(string kind)
+        {
+            switch (kind)
+            {
+                case "data-cursor":
+                    await Checkpoints.SetCheckpointAsync(
+                        "nosql:data:db:items:00001",
+                        new NoSqlPageCheckpoint(
+                            2, "range-json", 500, 64L * 1024 * 1024, null, 0, 0, 0, true));
+                    break;
+                case "data-page":
+                    await WriteFileAsync(
+                        ".pages/data/db/items/range-00001/page-00000001.json.gz", """{"id":"a"}""");
+                    break;
+                case "data-file":
+                    await WriteFileAsync("data/db/items/part-00001.json.gz", """{"id":"a"}""");
+                    break;
+                case "catch-up":
+                    await Checkpoints.SetCheckpointAsync(
+                        CatchUpScope,
+                        new NoSqlChangeFeedCheckpoint(
+                            2, 500, 64L * 1024 * 1024, "LatestVersion",
+                            OriginalStart, OriginalStart, 0, 0, 0, false));
+                    break;
+                case "position":
+                    await Checkpoints.SetCheckpointAsync(
+                        PositionScope,
+                        new ChangeFeedPosition(
+                            "db", "items", "range-json", OriginalStart, "end", 0, 0));
+                    break;
+                case "delta-file":
+                    await WriteFileAsync("changefeed/db/items/delta-00001.json.gz", """{"id":"a"}""");
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(kind));
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Checkpoints.DisposeAsync();
+            logger.Dispose();
+            Delete(root);
+        }
     }
 
     private static BackupOperationDescriptor Descriptor() =>

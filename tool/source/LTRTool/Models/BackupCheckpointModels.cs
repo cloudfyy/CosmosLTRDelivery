@@ -85,6 +85,12 @@ public sealed record NoSqlChangeFeedStartCheckpoint(
     double RequestCharge,
     bool Complete);
 
+public sealed record NoSqlChangeFeedBindingCheckpoint(
+    int SchemaVersion,
+    string ChangeFeedMode,
+    string FeedRangeJson,
+    string StartContinuationToken);
+
 public sealed record GremlinExportCheckpoint(
     int SchemaVersion,
     int PageSize,
