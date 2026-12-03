@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text;
 using CosmosLab.Common;
+using Gremlin.Net.Driver;
+using Gremlin.Net.Driver.Messages;
 using Serilog;
 
 namespace CosmosLab.LTRTool.Tests;
@@ -117,6 +119,45 @@ public sealed class GremlinRecoveryFormatTests
             record.RootElement.GetProperty("inVertex").GetProperty("id").GetString());
         Assert.AreEqual("p2",
             record.RootElement.GetProperty("inVertex").GetProperty("partitionKey").GetString());
+    }
+
+    [TestMethod]
+    public async Task GraphSonPageConversionPreservesNestedPropertiesAndWireFieldNames()
+    {
+        var properties = new Dictionary<string, object>
+        {
+            ["Name"] = new[] { new { value = "Ada", properties = new { source = "imported" } } }
+        };
+        var row = new Dictionary<string, object>
+        {
+            ["id"] = "v1", ["label"] = "person", ["_partition"] = "p1",
+            ["properties"] = properties
+        };
+        using var client = new StaticGremlinClient(new ResultSet<Dictionary<string, object>>(
+            [row], new Dictionary<string, object> { ["x-ms-request-charge"] = 1.25 }));
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var executor = new GremlinQueryExecutor(new RequestChargeThrottle(1000, logger), logger);
+
+        var page = await executor.SubmitJsonAsync(client, "g.V().limit(1)", CancellationToken.None);
+        var record = Json(GremlinRecoveryFormat.NormalizeVertex(page.Rows.Single(), "pk"));
+
+        Assert.AreEqual(1.25, page.RequestCharge);
+        Assert.AreEqual("p1", record.GetProperty("partitionKey").GetString());
+        var value = record.GetProperty("properties").GetProperty("Name")[0];
+        Assert.AreEqual("Ada", value.GetProperty("value").GetString());
+        Assert.AreEqual("imported", value.GetProperty("properties").GetProperty("source").GetString());
+    }
+
+    private sealed class StaticGremlinClient(ResultSet<Dictionary<string, object>> rows) : IGremlinClient
+    {
+        public Task<ResultSet<T>> SubmitAsync<T>(RequestMessage requestMessage) =>
+            Task.FromResult(rows is ResultSet<T> result
+                ? result
+                : throw new InvalidOperationException("The test only returns GraphSON objects."));
+
+        public void Dispose()
+        {
+        }
     }
 
     [TestMethod]

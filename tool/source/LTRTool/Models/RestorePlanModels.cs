@@ -64,6 +64,32 @@ public sealed record RestoreTargetSnapshot(
     JsonObject? Metadata,
     bool HasData);
 
+internal sealed record RestoreApplyResult(
+    string Operation,
+    string Status,
+    string RestoreId,
+    string PlanPath,
+    string ReportPath,
+    bool WritesStarted,
+    long RecordsCreated,
+    int VerifiedResources);
+
+internal sealed record RestoreTargetCounts(long Documents, long Vertices, long Edges);
+
+internal interface IRestoreTargetWriter
+{
+    Task CreateAsync(
+        RestoreResourcePlan resource,
+        string kind,
+        System.Text.Json.JsonElement record,
+        CancellationToken cancellationToken);
+
+    Task<RestoreTargetCounts> CountAsync(
+        LtrApi api,
+        string targetContainer,
+        CancellationToken cancellationToken);
+}
+
 public interface IRestoreTargetReader
 {
     Task<RestoreTargetSnapshot> ReadAsync(

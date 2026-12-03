@@ -187,7 +187,7 @@ Working directory precedence: --working-directory,
 COSMOS_LTR_WORKING_DIRECTORY, backup.workingDirectory in --config,
 then the OS temporary directory's cosmos-ltr subdirectory.
 
-Read-only restore planning: LTRTool restore --config FILE --mode Plan
+Restore preflight or creation: LTRTool restore --config FILE --mode Plan|Apply
 Use LTRTool restore --help for the separate restore configuration contract.
 """;
 

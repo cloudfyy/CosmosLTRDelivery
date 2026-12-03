@@ -93,20 +93,18 @@ public sealed class GremlinPagedExporter
         var checkpointScope = $"gremlin:{database}:{graph}:{kind}";
         var files = checkpoints is null
             ? []
-            : (await checkpoints.GetFilesAsync(relativePrefix, cancellationToken)).ToList();
+            : (await checkpoints.GetFilesAsync(relativePrefix, cancellationToken))
+                .OrderBy(file => file.RelativePath.Length)
+                .ThenBy(file => file.RelativePath, StringComparer.Ordinal).ToList();
         GremlinExportCheckpoint? state = checkpoints is null
             ? null
             : await checkpoints.GetCheckpointAsync<GremlinExportCheckpoint>(
                 checkpointScope, cancellationToken: cancellationToken);
-        if (state is not null &&
-            (state.SchemaVersion != 2 ||
-             state.PageSize != effectivePageSize ||
-             state.MaxUncompressedBytes != effectiveMaxPageBytes ||
-             state.NextPart != files.Count ||
-             state.NextSkip != state.ItemCount ||
-             state.NextPart < 0))
+        if (checkpoints is not null &&
+            (state is null ? files.Count != 0 : !MatchesCheckpoint(
+                state, files, relativePrefix, effectivePageSize, effectiveMaxPageBytes)))
         {
-            await checkpoints!.ResetAsync(checkpointScope, relativePrefix, cancellationToken);
+            await checkpoints.ResetAsync(checkpointScope, relativePrefix, cancellationToken);
             state = null;
             files = [];
         }
@@ -211,6 +209,40 @@ public sealed class GremlinPagedExporter
         return new GremlinPageExport([.. files], itemCount, requestCharge, labelCounts);
     }
 
+    private static bool MatchesCheckpoint(
+        GremlinExportCheckpoint state,
+        IReadOnlyList<LocalRecoveryFile> files,
+        string prefix,
+        int pageSize,
+        long maxPageBytes)
+    {
+        if (state.SchemaVersion != 2 ||
+            state.PageSize != pageSize ||
+            state.MaxUncompressedBytes != maxPageBytes ||
+            state.NextPart != files.Count ||
+            state.NextSkip < 0 ||
+            state.NextSkip != state.ItemCount ||
+            (!state.Complete && state.NextSkip % pageSize != 0) ||
+            !double.IsFinite(state.RequestCharge) || state.RequestCharge < 0 ||
+            state.LabelCounts is null || state.LabelCounts.Values.Any(count => count <= 0) ||
+            state.LabelCounts.Values.Sum() != state.ItemCount ||
+            files.Sum(file => file.ItemCount) != state.ItemCount)
+        {
+            return false;
+        }
+        for (var index = 0; index < files.Count; index++)
+        {
+            if (files[index].RelativePath != PartPath(prefix, index))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string PartPath(string prefix, int partIndex) =>
+        $"{prefix}part-{partIndex + 1:D5}.json.gz";
+
     private Task<GremlinPageExport> ExportAsync(
         GremlinClient client,
         Func<int, int, string> query,
@@ -257,8 +289,7 @@ public sealed class GremlinPagedExporter
                     "UncompressedBytes={UncompressedBytes} ConfiguredMaximum={ConfiguredMaximum}",
                     database, graph, kind, chunk.UncompressedBytes, maxUncompressedBytes);
             }
-            var relativePath =
-                $"{relativePrefix}part-{nextPart + index + 1:D5}.json.gz";
+            var relativePath = PartPath(relativePrefix, nextPart + index);
             var localPath = Path.Combine(
                 workRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));
             await GzipJsonLines.WriteAtomicallyAsync(

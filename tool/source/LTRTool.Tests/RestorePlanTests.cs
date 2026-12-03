@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CosmosLab.Common;
+using Microsoft.Azure.Cosmos;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
@@ -76,6 +77,144 @@ public sealed class RestorePlanTests
             finding.Code == "NotPointInTimeRestore"));
         Assert.IsTrue(plan.Findings.Any(finding =>
             finding.Code == "NonAtomicSnapshot"));
+    }
+
+    [TestMethod]
+    public async Task ApplyCreatesOnlyFinalNoSqlRecordsAndVerifiesReadback()
+    {
+        using var fixture = PlanFixture.NoSql(
+            [
+                """{"id":"a","tenant":"t","user":null,"value":1}""",
+                """{"id":"b","tenant":"t","user":"u"}"""
+            ],
+            [
+                """{"current":{"id":"a","tenant":"t","user":null,"value":2,"_etag":"old"},"metadata":{"operationType":"replace","lsn":11}}""",
+                """{"metadata":{"operationType":"delete","lsn":12,"id":"b","partitionKey":{"tenant":"t","user":"u"}}}""",
+                """{"current":{"id":"c","tenant":"t"},"metadata":{"operationType":"create","lsn":13}}"""
+            ],
+            paths: ["/tenant", "/user"],
+            changeFeedMode: NoSqlChangeFeedMode.AllVersionsAndDeletes);
+        var target = new RecordingRestoreWriter();
+
+        var result = await fixture.ApplyAsync(target);
+
+        Assert.AreEqual("Completed", result.Status);
+        Assert.AreEqual(2L, result.RecordsCreated);
+        Assert.AreEqual(1, result.VerifiedResources);
+        var items = target.Records.ToDictionary(
+            row => row.Record.GetProperty("id").GetString()!, row => row.Record);
+        CollectionAssert.AreEquivalent(new[] { "a", "c" }, items.Keys.ToArray());
+        Assert.AreEqual(2, items["a"].GetProperty("value").GetInt32());
+        Assert.AreEqual(new PartitionKeyBuilder().Add("t").AddNullValue().Build(),
+            RestoreTargetWriter.BuildPartitionKey(items["a"], ["/tenant", "/user"]));
+        Assert.AreEqual(new PartitionKeyBuilder().Add("t").AddNoneType().Build(),
+            RestoreTargetWriter.BuildPartitionKey(items["c"], ["/tenant", "/user"]));
+        using var body = RestoreTargetWriter.CreateDocumentBody(items["a"]);
+        using var document = await JsonDocument.ParseAsync(body);
+        Assert.IsFalse(document.RootElement.TryGetProperty("_etag", out _));
+        Assert.IsTrue(File.Exists(result.PlanPath));
+        Assert.IsTrue(File.Exists(result.ReportPath));
+    }
+
+    [TestMethod]
+    public async Task ApplyCreatesGremlinVerticesBeforeCrossPartitionEdges()
+    {
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("same", "p1"), Vertex("same", "p2")],
+            [Edge("edge", "same", "p1", "same", "p2")]);
+        var target = new RecordingRestoreWriter();
+
+        var result = await fixture.ApplyAsync(target);
+
+        Assert.AreEqual("Completed", result.Status);
+        CollectionAssert.AreEqual(new[] { "vertex", "vertex", "edge" },
+            target.Records.Select(row => row.Kind).ToArray());
+        var vertex = GremlinRestoreMutation.Build(target.Records[0].Record, "vertex", "/pk");
+        Assert.Contains(".property(list,", vertex.Query, StringComparison.Ordinal);
+        var edge = GremlinRestoreMutation.Build(target.Records[2].Record, "edge", "/pk");
+        Assert.Contains(".to(g.V([", edge.Query, StringComparison.Ordinal);
+        Assert.AreEqual("p1", edge.Bindings["v0"]);
+        Assert.AreEqual("p2", edge.Bindings["v4"]);
+        Assert.Contains("edge", edge.Bindings.Values);
+        Assert.IsFalse(edge.Query.Contains("same", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task ApplyDoesNotWriteToNonemptyTargets()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Target.HasData = true;
+        var writer = new RecordingRestoreWriter();
+
+        var result = await fixture.ApplyAsync(writer);
+
+        Assert.AreEqual("Blocked", result.Status);
+        Assert.IsFalse(result.WritesStarted);
+        Assert.IsEmpty(writer.Records);
+        Assert.AreEqual(0, writer.CountCalls);
+    }
+
+    [TestMethod]
+    public async Task ApplyRejectsUnsupportedGremlinWriteShapeBeforeAnyCreate()
+    {
+        var edge = JsonNode.Parse(Edge("edge", "a", "p1", "b", "p2"))!.AsObject();
+        edge["properties"]!["weight"] = new JsonArray(1, 2);
+        using var fixture = PlanFixture.Gremlin(
+            [Vertex("a", "p1"), Vertex("b", "p2")], [edge.ToJsonString()]);
+        var writer = new RecordingRestoreWriter();
+
+        var result = await fixture.ApplyAsync(writer);
+
+        Assert.AreEqual("Blocked", result.Status);
+        Assert.IsFalse(result.WritesStarted);
+        Assert.IsEmpty(writer.Records);
+        Assert.AreEqual(0, fixture.Target.Calls);
+        var plan = await File.ReadAllTextAsync(result.PlanPath);
+        Assert.Contains("one value per edge property", plan, StringComparison.Ordinal);
+    }
+
+    [TestMethod]
+    public async Task ApplyRejectsUpsertBeforeReadingTheBackup()
+    {
+        using var fixture = PlanFixture.NoSql([ """{"id":"a","pk":"one"}""" ]);
+        fixture.Configuration = fixture.Configuration with { WriteMode = RestoreWriteMode.Upsert };
+        var writer = new RecordingRestoreWriter();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => fixture.ApplyAsync(writer));
+
+        Assert.IsEmpty(fixture.Source.Reads);
+        Assert.IsEmpty(writer.Records);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ApplyRecordsFailureAfterWritesOrReadbackMismatch(bool failCreate)
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one"}""", """{"id":"b","pk":"one"}"""]);
+        var writer = new RecordingRestoreWriter
+        {
+            FailAfter = failCreate ? 1 : null,
+            OverrideDocumentCount = failCreate ? null : 1
+        };
+        if (failCreate)
+        {
+            await Assert.ThrowsAsync<IOException>(() => fixture.ApplyAsync(writer));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => fixture.ApplyAsync(writer));
+        }
+
+        var reportFile = Directory.GetFiles(
+            fixture.Configuration.WorkingDirectory!, "apply.json", SearchOption.AllDirectories).Single();
+        using var report = JsonDocument.Parse(await File.ReadAllTextAsync(reportFile));
+        Assert.AreEqual("Failed", report.RootElement.GetProperty("status").GetString());
+        Assert.IsTrue(report.RootElement.GetProperty("writesStarted").GetBoolean());
+        Assert.AreEqual(expected: failCreate ? 1L : 2L,
+            actual: report.RootElement.GetProperty("recordsCreated").GetInt64());
+        Assert.AreEqual(0, report.RootElement.GetProperty("verifiedResources").GetInt32());
     }
 
     [TestMethod]
@@ -631,10 +770,13 @@ public sealed class RestorePlanTests
     }
 
     [TestMethod]
-    public void ExecutionAndDuplicateOptionsAreRejected()
+    public void RestoreRequiresExplicitApplyAndRejectsUnsupportedModesAndDuplicateOptions()
     {
+        Assert.AreEqual(RestoreMode.Plan, RestoreOptions.Parse(["restore", "--config", "restore.json"]).Mode);
+        Assert.AreEqual(RestoreMode.Apply,
+            RestoreOptions.Parse(["restore", "--config", "restore.json", "--mode", "Apply"]).Mode);
         Assert.Throws<ArgumentException>(() =>
-            RestoreOptions.Parse(["restore", "--config", "restore.json", "--mode", "Apply"]));
+            RestoreOptions.Parse(["restore", "--config", "restore.json", "--mode", "Overwrite"]));
         Assert.Throws<ArgumentException>(() =>
             RestoreOptions.Parse(["restore", "--config", "a.json", "--config", "b.json"]));
         Assert.Throws<ArgumentException>(() => RestoreOptions.Parse(["restore"]));
@@ -711,6 +853,37 @@ public sealed class RestorePlanTests
         var record = JsonNode.Parse(edge)!.AsObject();
         record["inVertex"]!.AsObject().Remove("partitionKey");
         return record.ToJsonString();
+    }
+
+    private sealed class RecordingRestoreWriter : IRestoreTargetWriter
+    {
+        public List<(string Kind, JsonElement Record)> Records { get; } = [];
+        public int? FailAfter { get; init; }
+        public long? OverrideDocumentCount { get; init; }
+        public int CountCalls { get; private set; }
+
+        public Task CreateAsync(
+            RestoreResourcePlan resource, string kind, JsonElement record, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Records.Count == FailAfter)
+            {
+                throw new IOException("Simulated target create failure.");
+            }
+            Records.Add((kind, record.Clone()));
+            return Task.CompletedTask;
+        }
+
+        public Task<RestoreTargetCounts> CountAsync(
+            LtrApi api, string targetContainer, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CountCalls++;
+            return Task.FromResult(new RestoreTargetCounts(
+                OverrideDocumentCount ?? Records.Count(row => row.Kind == "item"),
+                Records.Count(row => row.Kind == "vertex"),
+                Records.Count(row => row.Kind == "edge")));
+        }
     }
 }
 
@@ -823,6 +996,9 @@ internal sealed class PlanFixture : IDisposable
 
     public Task<RestorePlan> RunAsync() =>
         new RestoreApplication(Configuration, Source, Target, logger).RunAsync();
+
+    public Task<RestoreApplyResult> ApplyAsync(IRestoreTargetWriter writer) =>
+        new RestoreApplication(Configuration, Source, Target, logger).RunApplyAsync(writer);
 
     public async Task<RecoveryValidation> ValidateBackupAsync()
     {

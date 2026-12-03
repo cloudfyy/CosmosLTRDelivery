@@ -624,8 +624,9 @@ public sealed class RecoverySetStorage
 
         foreach (var file in files)
         {
-            var finalBlobName = $"{location.FinalPrefix}/{file.RelativePath}";
-            await uploader.UploadAsync(container, finalBlobName, file, cancellationToken);
+            await uploader.PromoteAsync(
+                container, $"{location.StagingPrefix}/{file.RelativePath}",
+                $"{location.FinalPrefix}/{file.RelativePath}", file, cancellationToken);
         }
         await VerifyFilesAsync(
             container, location.FinalPrefix, files, "primary", cancellationToken);
@@ -803,16 +804,18 @@ public sealed class RecoverySetStorage
             ValidateRelativePath(file.RelativePath);
             var blob = container.GetBlobClient($"{prefix}/{file.RelativePath}");
             var properties = await blob.GetPropertiesAsync(cancellationToken: cancellationToken);
+            if (!ResumableBlobUploader.IsCommitted(properties.Value))
+            {
+                throw new InvalidDataException(
+                    $"{location} blob copy for '{file.RelativePath}' is not committed.");
+            }
             if (properties.Value.ContentLength != file.ByteCount)
             {
                 throw new InvalidDataException(
                     $"{location} blob size mismatch for '{file.RelativePath}': " +
                     $"expected {file.ByteCount}, found {properties.Value.ContentLength}.");
             }
-            if (properties.Value.Metadata.TryGetValue("ltrsha256", out var committedHash) &&
-                string.Equals(committedHash, file.Sha256, StringComparison.Ordinal) &&
-                properties.Value.Metadata.TryGetValue("ltrbytecount", out var committedSize) &&
-                committedSize == file.ByteCount.ToString(CultureInfo.InvariantCulture))
+            if (ResumableBlobUploader.MatchesCommittedBlob(properties.Value, file))
             {
                 logger.Information(
                     "Remote blob verified from committed upload metadata. File={File} Location={Location}",

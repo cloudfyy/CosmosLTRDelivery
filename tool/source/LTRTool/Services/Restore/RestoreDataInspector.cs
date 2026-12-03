@@ -10,11 +10,13 @@ public sealed class RestoreDataInspector : IDisposable
 {
     private readonly SqliteConnection connection;
     private readonly ILogger logger;
+    private readonly bool capturePayloads;
     private SqliteTransaction? transaction;
 
-    public RestoreDataInspector(string indexPath, ILogger logger)
+    public RestoreDataInspector(string indexPath, ILogger logger, bool capturePayloads = false)
     {
         this.logger = logger.ForContext<RestoreDataInspector>();
+        this.capturePayloads = capturePayloads;
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(indexPath))!);
         using (new FileStream(indexPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
@@ -38,6 +40,7 @@ public sealed class RestoreDataInspector : IDisposable
                     partition_key TEXT NOT NULL,
                     id TEXT NOT NULL,
                     label TEXT NOT NULL,
+                    payload TEXT,
                     PRIMARY KEY(resource, kind, partition_key, id));
                 CREATE INDEX vertex_lookup ON identities(resource, kind, id, label);
                 """;
@@ -141,7 +144,7 @@ public sealed class RestoreDataInspector : IDisposable
                         var id = RequiredString(item, "id");
                         var key = JsonSerializer.Serialize(paths.Select(path =>
                             ScalarKey(ReadPath(item, path))).ToArray());
-                        if (!Insert(container.Container, "item", key, id, "") && !isDelta)
+                        if (!Insert(container.Container, "item", key, id, "", item, overlay: isDelta) && !isDelta)
                         {
                             throw new InvalidDataException("Duplicate id and partition key in the full export.");
                         }
@@ -188,7 +191,11 @@ public sealed class RestoreDataInspector : IDisposable
                     var label = RequiredString(vertex, "label");
                     var key = ScalarKey(RequiredProperty(vertex, "partitionKey"));
                     IncrementLabel(vertexCountsByLabel, label);
-                    if (!Insert(container.Container, "vertex", key, id, label))
+                    if (capturePayloads)
+                    {
+                        _ = GremlinRestoreMutation.Build(vertex, "vertex", paths[0]);
+                    }
+                    if (!Insert(container.Container, "vertex", key, id, label, vertex))
                     {
                         throw new InvalidDataException("Duplicate Gremlin vertex identity.");
                     }
@@ -207,7 +214,11 @@ public sealed class RestoreDataInspector : IDisposable
                         container.Container, outVertex.Id, outVertex.PartitionKey, outVertex.Label);
                     _ = ResolveVertex(
                         container.Container, inVertex.Id, inVertex.PartitionKey, inVertex.Label);
-                    if (!Insert(container.Container, "edge", outKey, id, label))
+                    if (capturePayloads)
+                    {
+                        _ = GremlinRestoreMutation.Build(edge, "edge", paths[0]);
+                    }
+                    if (!Insert(container.Container, "edge", outKey, id, label, edge))
                     {
                         throw new InvalidDataException("Duplicate Gremlin edge identity.");
                     }
@@ -329,19 +340,46 @@ public sealed class RestoreDataInspector : IDisposable
         return count;
     }
 
-    private bool Insert(string resource, string kind, string key, string id, string label)
+    private bool Insert(
+        string resource, string kind, string key, string id, string label,
+        JsonElement record, bool overlay = false)
     {
         using var command = CreateCommand("""
-            INSERT INTO identities(resource,kind,partition_key,id,label)
-            VALUES($resource,$kind,$key,$id,$label)
-            ON CONFLICT(resource,kind,partition_key,id) DO NOTHING;
+            INSERT INTO identities(resource,kind,partition_key,id,label,payload)
+            VALUES($resource,$kind,$key,$id,$label,$payload)
+            ON CONFLICT(resource,kind,partition_key,id)
+                DO UPDATE SET payload=excluded.payload WHERE $overlay;
             """);
         command.Parameters.AddWithValue("$resource", resource);
         command.Parameters.AddWithValue("$kind", kind);
         command.Parameters.AddWithValue("$key", key);
         command.Parameters.AddWithValue("$id", id);
         command.Parameters.AddWithValue("$label", label);
+        command.Parameters.AddWithValue("$payload", capturePayloads ? record.GetRawText() : DBNull.Value);
+        command.Parameters.AddWithValue("$overlay", capturePayloads && overlay);
         return command.ExecuteNonQuery() == 1;
+    }
+
+    internal IEnumerable<JsonElement> ReadPayloads(
+        string resource, string kind, CancellationToken cancellationToken)
+    {
+        if (!capturePayloads)
+        {
+            throw new InvalidOperationException("The inspection did not prepare restore payloads.");
+        }
+        using var command = CreateCommand("""
+            SELECT payload FROM identities WHERE resource=$resource AND kind=$kind
+            ORDER BY partition_key,id;
+            """);
+        command.Parameters.AddWithValue("$resource", resource);
+        command.Parameters.AddWithValue("$kind", kind);
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var record = JsonDocument.Parse(reader.GetString(0));
+            yield return record.RootElement;
+        }
     }
 
     private void Delete(string resource, string kind, string key, string id)
@@ -559,7 +597,7 @@ public sealed class RestoreDataInspector : IDisposable
         name.EndsWith(".json.gz", StringComparison.Ordinal) &&
         name[prefix.Length..^8] is { Length: > 0 } number && number.All(char.IsAsciiDigit);
 
-    private static JsonElement ReadPath(JsonElement item, string path)
+    internal static JsonElement ReadPath(JsonElement item, string path)
     {
         foreach (var segment in SplitPath(path))
         {

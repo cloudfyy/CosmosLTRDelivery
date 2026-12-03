@@ -24,7 +24,7 @@ public sealed class GremlinQueryExecutor(RequestChargeThrottle throttle, ILogger
             new ConnectionPoolSettings { PoolSize = 1 });
 
     public async Task<ResultSet<T>> SubmitAsync<T>(
-        GremlinClient client,
+        IGremlinClient client,
         string query,
         CancellationToken cancellationToken)
     {
@@ -59,18 +59,14 @@ public sealed class GremlinQueryExecutor(RequestChargeThrottle throttle, ILogger
     }
 
     public async Task<GremlinQueryPage> SubmitJsonAsync(
-        GremlinClient client,
+        IGremlinClient client,
         string query,
         CancellationToken cancellationToken)
     {
         var rows = await SubmitAsync<Dictionary<string, object>>(
             client, query, cancellationToken);
         var jsonRows = rows.Select(row =>
-        {
-            using var document = JsonDocument.Parse(
-                JsonSerializer.Serialize(row, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-            return document.RootElement.Clone();
-        }).ToArray();
+            JsonSerializer.SerializeToElement(row, JsonSerializerOptions.Web)).ToArray();
         return new GremlinQueryPage(jsonRows, ReadRequestCharge(rows));
     }
 

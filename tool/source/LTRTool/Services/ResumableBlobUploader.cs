@@ -21,6 +21,7 @@ public sealed class ResumableBlobUploader(
 {
     public const int MaximumBlockCount = 50_000;
     private const long MiB = 1024L * 1024;
+    private static readonly TimeSpan CopyTimeout = TimeSpan.FromMinutes(10);
     private readonly ILogger logger = logger.ForContext<ResumableBlobUploader>();
 
     public static BlobUploadPlan CreatePlan(string sha256, long byteCount, int blockSizeMiB)
@@ -154,6 +155,100 @@ public sealed class ResumableBlobUploader(
             file.RelativePath, blobName, plan.BlockIds.Length, file.ByteCount, file.Sha256);
     }
 
+    internal async Task PromoteAsync(
+        BlobContainerClient container,
+        string stagedName,
+        string finalName,
+        LocalRecoveryFile file,
+        CancellationToken cancellationToken)
+    {
+        RecoverySetStorage.ValidateRelativePath(stagedName);
+        RecoverySetStorage.ValidateRelativePath(finalName);
+        var source = container.GetBlobClient(stagedName);
+        var destination = container.GetBlobClient(finalName);
+        validateOperation?.Invoke();
+        var current = await ReadPropertiesIfFoundAsync(destination, cancellationToken);
+        if (current is not null && current.CopyStatus == CopyStatus.Pending)
+        {
+            if (current.CopySource != source.Uri || string.IsNullOrEmpty(current.CopyId))
+            {
+                throw new InvalidDataException(
+                    $"A pending copy of '{file.RelativePath}' is not tied to this staging blob.");
+            }
+            current = await WaitForCopyAsync(destination, current.CopyId, file.RelativePath, cancellationToken);
+        }
+        validateOperation?.Invoke();
+        if (current is not null && MatchesCommittedBlob(current, file))
+        {
+            logger.Information(
+                "Blob publication resumed as complete. File={File} Blob={Blob} Bytes={Bytes}",
+                file.RelativePath, finalName, file.ByteCount);
+            return;
+        }
+
+        var staged = (await source.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
+        if (!MatchesCommittedBlob(staged, file))
+        {
+            throw new InvalidDataException(
+                $"Staged blob no longer matches the verified upload for '{file.RelativePath}'.");
+        }
+        validateOperation?.Invoke();
+        var operation = await destination.StartCopyFromUriAsync(
+            source.Uri,
+            new BlobCopyFromUriOptions
+            {
+                SourceConditions = new BlobRequestConditions { IfMatch = staged.ETag },
+                DestinationConditions = current is null
+                    ? new BlobRequestConditions { IfNoneMatch = ETag.All }
+                    : new BlobRequestConditions { IfMatch = current.ETag }
+            },
+            cancellationToken);
+        var copied = await WaitForCopyAsync(destination, operation.Id, file.RelativePath, cancellationToken);
+        validateOperation?.Invoke();
+        if (copied.CopyStatus != CopyStatus.Success || !MatchesCommittedBlob(copied, file))
+        {
+            throw new InvalidDataException(
+                $"Server-side copy of '{file.RelativePath}' did not verify (status: {copied.CopyStatus}).");
+        }
+        logger.Information(
+            "Blob published by server-side copy. File={File} Blob={Blob} Bytes={Bytes}",
+            file.RelativePath, finalName, file.ByteCount);
+    }
+
+    private async Task<BlobProperties> WaitForCopyAsync(
+        BlobClient destination,
+        string copyId,
+        string relativePath,
+        CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(CopyTimeout);
+        try
+        {
+            while (true)
+            {
+                validateOperation?.Invoke();
+                var current = (await destination.GetPropertiesAsync(cancellationToken: deadline.Token)).Value;
+                if (current.CopyId != copyId)
+                {
+                    throw new InvalidDataException(
+                        $"The server-side copy of '{relativePath}' changed during publication.");
+                }
+                if (current.CopyStatus != CopyStatus.Pending)
+                {
+                    return current;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), deadline.Token);
+            }
+        }
+        catch (OperationCanceledException) when (
+            deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Server-side copy of '{relativePath}' did not finish within {CopyTimeout.TotalMinutes} minutes.");
+        }
+    }
+
     private static async Task<HashSet<string>> ReadStagedBlockIdsAsync(
         BlockBlobClient blob,
         CancellationToken cancellationToken)
@@ -182,19 +277,31 @@ public sealed class ResumableBlobUploader(
         LocalRecoveryFile file,
         CancellationToken cancellationToken)
     {
+        var properties = await ReadPropertiesIfFoundAsync(blob, cancellationToken);
+        return properties is not null && MatchesCommittedBlob(properties, file);
+    }
+
+    internal static bool IsCommitted(BlobProperties properties) =>
+        properties.CopyStatus == default || properties.CopyStatus == CopyStatus.Success;
+
+    internal static bool MatchesCommittedBlob(BlobProperties properties, LocalRecoveryFile file) =>
+        IsCommitted(properties) && properties.ContentLength == file.ByteCount &&
+        properties.Metadata.TryGetValue("ltrsha256", out var sha256) &&
+        string.Equals(sha256, file.Sha256, StringComparison.Ordinal) &&
+        properties.Metadata.TryGetValue("ltrbytecount", out var byteCount) &&
+        byteCount == file.ByteCount.ToString(CultureInfo.InvariantCulture);
+
+    private static async Task<BlobProperties?> ReadPropertiesIfFoundAsync(
+        BlobBaseClient blob,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            var properties = await blob.GetPropertiesAsync(
-                cancellationToken: cancellationToken);
-            return properties.Value.ContentLength == file.ByteCount &&
-                properties.Value.Metadata.TryGetValue("ltrsha256", out var sha256) &&
-                string.Equals(sha256, file.Sha256, StringComparison.Ordinal) &&
-                properties.Value.Metadata.TryGetValue("ltrbytecount", out var byteCount) &&
-                byteCount == file.ByteCount.ToString(CultureInfo.InvariantCulture);
+            return (await blob.GetPropertiesAsync(cancellationToken: cancellationToken)).Value;
         }
         catch (RequestFailedException error) when (error.Status == 404)
         {
-            return false;
+            return null;
         }
     }
 

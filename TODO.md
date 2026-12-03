@@ -20,22 +20,21 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     invalid charges, and structured logging.
 
 - [ ] **P0: Establish isolated restore drills before claiming proven recoverability.**
-  - Source: [current restore command capabilities](tool/source/LTRTool/Configuration/RestoreOptions.cs#L39).
-  - Restore currently performs read-only validation and planning; actual
-    `Apply` execution is not implemented. Track execution support as an explicit
-    prerequisite rather than treating a successful plan as a successful restore.
-  - Once execution is available, restore representative backups into isolated
-    targets and verify identities, counts, Gremlin endpoints, and critical queries.
-  - Record drill results separately from export/checksum validation.
+  - [CreateOnly Apply](tool/source/LTRTool/RestoreApplication.cs) is implemented
+    and exercised with local test doubles for both APIs. It requires a fresh
+    preflight, an isolated empty target, and count verification.
+  - Run the [isolated Azure drill](README.md#175-isolated-azure-restore-drill)
+    with a representative backup for each API. Verify identities, counts,
+    Gremlin endpoints and critical queries. Live results remain pending.
 
-- [ ] **P2: Avoid uploading the same data from the worker twice during publication.**
+- [x] **P2: Avoid uploading the same data from the worker twice during publication.**
   - Sources: [staging upload](tool/source/LTRTool/Services/RecoverySetStorage.cs#L598)
     and [final publication](tool/source/LTRTool/Services/RecoverySetStorage.cs#L613).
-  - Evaluate storage-side copying or an immutable-object publication scheme
-    instead of uploading local files independently to both prefixes.
-  - Preserve operation leases, resumability, integrity validation, and the final
-    `COMPLETED` marker as the publication boundary. Measure worker traffic,
-    elapsed time, and storage costs before selecting an approach.
+  - Uses conditional Azure Storage copy inside the same container, preserving
+    leases, verified resumption and the final `COMPLETED` marker.
+  - Local transport tests verify requests carry no worker payload and reject
+    failed copies and mismatched metadata. Measure live cost and duration
+    during a deployment drill.
 
 ## NoSQL
 
@@ -125,29 +124,24 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     account. It does not independently verify PITR, source completeness, or
     restore target compatibility.
 
-- [ ] **P1: Strengthen graph pagination and resume boundaries.**
+- [x] **P1: Strengthen graph pagination and resume boundaries.**
   - Sources: [range query construction](tool/source/LTRTool/Models/GremlinRecoveryFormat.cs#L29)
     and [offset checkpointing](tool/source/LTRTool/Services/GremlinPagedExporter.cs#L65).
-  - Current queries use `range(skip, skip + count)` without explicit stable
-    ordering; saved offsets alone do not prove continuity when the source changes.
-  - Establish a static source first, then evaluate partition-scoped traversal
-    and stable identity/keyset pagination only where Cosmos DB Gremlin supports it.
-  - Verify restart behavior and RU costs on large graphs before increasing
-    concurrency or changing page sizes.
+  - Resumes only contiguous, verified parts with a matching cursor and counts;
+    orphan or inconsistent checkpoints restart that graph stream.
+  - Static test fixtures compare resumed and uninterrupted outputs. Offset
+    traversal remains unchanged; compare both runs on the isolated Azure graph
+    and measure RU cost before choosing a different traversal.
 
-- [ ] **P1: Use a read-only Gremlin key and propagate cancellation.**
+- [x] **P1: Use a read-only Gremlin key and propagate cancellation.**
   - Sources: [backup key acquisition](tool/source/LTRTool/Services/GremlinExportService.cs#L41)
     and [existing key helper](tool/source/Common/LabConfiguration.cs#L179).
-  - Pass the existing `readOnly` option for backup reads and forward the operation
-    cancellation token through account-key acquisition.
-  - Verify that graph export works with the read-only key and that cancellation
-    interrupts authentication/key retrieval instead of waiting for its timeout.
+  - Export uses the existing `readOnly` option and propagates the operation
+    token through authentication/key retrieval. The RBAC script grants a
+    read-only key role; verify the new assignment on the isolated account.
 
-- [ ] **P2: Remove per-record JSON options allocation and redundant conversions.**
+- [x] **P2: Remove per-record JSON options allocation and redundant conversions.**
   - Source: [GremlinQueryExecutor.SubmitJsonAsync](tool/source/LTRTool/Services/GremlinQueryExecutor.cs#L61).
-  - Each result row currently creates JSON options and performs serialization,
-    parsing, and cloning.
-  - Evaluate `JsonSerializer.SerializeToElement` with cached
-    `JsonSerializerOptions.Web`, preserving the existing wire-format semantics.
-  - Verify representative vertex/edge property shapes and benchmark allocation
-    and throughput improvements before claiming a performance gain.
+  - Converts GraphSON rows using `SerializeToElement` and shared Web options.
+    Local tests check wire names and nested properties; no live performance gain
+    is claimed without measurement.

@@ -75,15 +75,11 @@ public sealed class RestoreTargetReader : IRestoreTargetReader, IDisposable
             bool hasData;
             if (api == LtrApi.NoSql)
             {
-                cosmosClient ??= new CosmosClient(endpoint.AbsoluteUri, credential, new CosmosClientOptions
-                {
-                    ApplicationName = "CosmosLTRTool-RestorePlan",
-                    ConnectionMode = ConnectionMode.Gateway
-                });
+                var client = GetNoSqlClient(endpoint);
                 snapshot = await metadata.ReadContainerAsync(
-                    cosmosClient, target, targetContainer, cancellationToken);
+                    client, target, targetContainer, cancellationToken);
                 await throttle.AcquireAsync(snapshot.RequestCharge, cancellationToken);
-                using var iterator = cosmosClient.GetContainer(target.DatabaseName, targetContainer)
+                using var iterator = client.GetContainer(target.DatabaseName, targetContainer)
                     .GetItemQueryIterator<int>(new QueryDefinition("SELECT TOP 1 VALUE 1 FROM c"),
                         requestOptions: new QueryRequestOptions
                         {
@@ -114,6 +110,12 @@ public sealed class RestoreTargetReader : IRestoreTargetReader, IDisposable
                 var vertices = await queries.SubmitAsync<Dictionary<string, object>>(
                     client, "g.V().limit(1)", cancellationToken);
                 hasData = vertices.Count != 0;
+                if (!hasData)
+                {
+                    var edges = await queries.SubmitAsync<Dictionary<string, object>>(
+                        client, "g.E().limit(1)", cancellationToken);
+                    hasData = edges.Count != 0;
+                }
             }
             logger.Information(
                 "Restore target read completed. Container={Container} HasData={HasData}",
@@ -122,7 +124,9 @@ public sealed class RestoreTargetReader : IRestoreTargetReader, IDisposable
         }
         catch (CosmosException error) when (error.StatusCode == HttpStatusCode.NotFound)
         {
-            logger.Warning("Pre-created restore target was not found. Container={Container}", targetContainer);
+            logger.Warning(
+                "Pre-created restore target was not found. Container={Container} ActivityId={ActivityId} " +
+                "Diagnostics={Diagnostics}", targetContainer, error.ActivityId, error.Diagnostics);
             return new RestoreTargetSnapshot(false, null, false);
         }
         catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
@@ -131,6 +135,18 @@ public sealed class RestoreTargetReader : IRestoreTargetReader, IDisposable
             return new RestoreTargetSnapshot(false, null, false);
         }
     }
+
+    internal RestoreTargetWriter CreateWriter(RestoreConfiguration configuration, ILogger operationLogger) =>
+        new(configuration, cloud, credential,
+            container => GetNoSqlClient(new Uri($"https://{configuration.Target.AccountName}.{cloud.DocumentSuffix}/"))
+                .GetContainer(configuration.Target.Database, container), operationLogger);
+
+    private CosmosClient GetNoSqlClient(Uri endpoint) =>
+        cosmosClient ??= new CosmosClient(endpoint.AbsoluteUri, credential, new CosmosClientOptions
+        {
+            ApplicationName = "CosmosLTRTool-Restore",
+            ConnectionMode = ConnectionMode.Gateway
+        });
 
     public void Dispose()
     {

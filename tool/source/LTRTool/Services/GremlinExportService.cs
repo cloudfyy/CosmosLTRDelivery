@@ -38,7 +38,8 @@ public sealed class GremlinExportService
         CancellationToken cancellationToken)
     {
         var startedUtc = checkpoints.StartedUtc;
-        var key = await cloud.ReadGremlinKeyAsync(credential, target.AccountResourceId);
+        var key = await cloud.ReadGremlinKeyAsync(
+            credential, target.AccountResourceId, readOnly: true, cancellationToken);
         var account = await metadata.ReadAccountAsync(
             null, target, cancellationToken);
         var database = await metadata.ReadDatabaseAsync(

@@ -1,6 +1,13 @@
 namespace CosmosLab.LTRTool;
 
-public sealed record RestoreOptions(string ConfigurationPath, string LogLevel)
+public enum RestoreMode
+{
+    Plan,
+    Apply
+}
+
+public sealed record RestoreOptions(
+    string ConfigurationPath, string LogLevel, RestoreMode Mode = RestoreMode.Plan)
 {
     public static RestoreOptions Parse(string[] arguments)
     {
@@ -17,11 +24,15 @@ public sealed record RestoreOptions(string ConfigurationPath, string LogLevel)
         {
             throw new ArgumentException("Restore requires an explicit --config FILE.");
         }
-        if (values.Remove("--mode", out var mode) &&
-            !mode.Equals("Plan", StringComparison.OrdinalIgnoreCase))
+        var mode = RestoreMode.Plan;
+        if (values.Remove("--mode", out var modeText))
         {
-            throw new ArgumentException(
-                "Only --mode Plan is implemented. Restore planning never writes target data.");
+            mode = modeText.ToUpperInvariant() switch
+            {
+                "PLAN" => RestoreMode.Plan,
+                "APPLY" => RestoreMode.Apply,
+                _ => throw new ArgumentException("Restore --mode must be Plan or Apply.")
+            };
         }
         var level = values.Remove("--log-level", out var logLevel)
             ? logLevel
@@ -30,17 +41,19 @@ public sealed record RestoreOptions(string ConfigurationPath, string LogLevel)
         {
             throw new ArgumentException($"Unknown restore option '{values.Keys.First()}'.");
         }
-        return new RestoreOptions(path, level);
+        return new RestoreOptions(path, level, mode);
     }
 
     public static string Usage => """
-LTRTool restore --config FILE [--mode Plan] [--log-level Verbose]
+LTRTool restore --config FILE [--mode Plan|Apply] [--log-level Verbose]
 
-Read-only recovery-set validation and planning for pre-created NoSQL/Gremlin targets.
 The config is the same unified configuration used for backup; it must contain a restore section.
-No target data, schema, throughput, or backup blobs are changed.
-Apply, overwrite execution, and resume execution are not implemented.
-The JSON plan and staging files are retained in restore workingDirectory.
-Exit codes: 0 = plan ready, 2 = plan blocked or invalid arguments, 1 = operation failed.
+Plan (default) is read-only. Apply creates records in pre-created, empty NoSQL or Gremlin
+targets in a separate account. It requires CreateOnly and an isolated target with no other writers.
+No schema, throughput, or backup blobs are changed. Apply does not overwrite, delete, roll back,
+or resume. If writes may have started, use a fresh empty target after failure.
+Reports and staging files are retained in restore workingDirectory.
+Exit codes: 0 = plan ready or Apply completed, 2 = blocked or invalid arguments,
+1 = operation failed, 130 = cancelled.
 """;
 }

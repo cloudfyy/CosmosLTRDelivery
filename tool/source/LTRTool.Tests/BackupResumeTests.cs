@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Text;
+using Azure.Core;
 using CosmosLab.Common;
 using Microsoft.Azure.Cosmos;
 using Microsoft.Extensions.Time.Testing;
@@ -779,7 +780,54 @@ public sealed class BackupResumeTests
     }
 
     [TestMethod]
-    public async Task GremlinResumeSkipsVerifiedPartsAfterProcessRestart()
+    public async Task GremlinExportPropagatesCancellationToKeyAuthentication()
+    {
+        var root = TestRoot();
+        using var logger = new LoggerConfiguration().CreateLogger();
+        var descriptor = Descriptor() with { Api = "Gremlin" };
+        var cloud = CloudEnvironment.For(descriptor.CloudName);
+        var target = new LtrTarget(
+            LtrApi.Gremlin, descriptor.AccountName, descriptor.AccountResourceId,
+            new Uri($"https://{descriptor.AccountName}.{cloud.GremlinSuffix}/"),
+            descriptor.DatabaseName, descriptor.Resources,
+            descriptor.StorageBlobEndpoint, null, descriptor.StorageContainer, null);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        try
+        {
+            await using var store = BackupCheckpointStore.Create(root, Resume(), descriptor, logger);
+            var service = new GremlinExportService(
+                new CosmosMetadataService(null, logger),
+                new RequestChargeThrottle(1000, logger), Resume(), logger);
+            var credential = new CancelledGremlinCredential(cancellation.Token);
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => service.ExportAsync(
+                target, LtrOptions.Parse(["export", "--api", "Gremlin"]), cloud, credential,
+                store.OperationRoot, store, cancellation.Token));
+        }
+        finally
+        {
+            Delete(root);
+        }
+    }
+
+    private sealed class CancelledGremlinCredential(CancellationToken expected) : TokenCredential
+    {
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("The export should use asynchronous authentication.");
+
+        public override ValueTask<AccessToken> GetTokenAsync(
+            TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Assert.AreEqual(expected, cancellationToken);
+            return ValueTask.FromCanceled<AccessToken>(cancellationToken);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task GremlinResumeMatchesUninterruptedExport(bool loseCursor)
     {
         var root = TestRoot();
         using var logger = new LoggerConfiguration().CreateLogger();
@@ -827,6 +875,10 @@ public sealed class BackupResumeTests
             catch (IOException)
             {
             }
+            if (loseCursor)
+            {
+                await firstRun.ResetAsync("gremlin:db:graph:vertices", ".unused/");
+            }
             await firstRun.DisposeAsync();
 
             await using var resumedRun = BackupCheckpointStore.Create(
@@ -846,11 +898,22 @@ public sealed class BackupResumeTests
                 row => GremlinRecoveryFormat.NormalizeVertex(row, "pk"),
                 checkpoints: resumedRun);
 
-            CollectionAssert.AreEqual(new[] { 2 }, offsets);
+            CollectionAssert.AreEqual(loseCursor ? new[] { 0, 2 } : new[] { 2 }, offsets);
             Assert.HasCount(2, result.Files);
             Assert.AreEqual(3L, result.ItemCount);
             Assert.AreEqual(2L, result.LabelCounts["person"]);
             Assert.AreEqual(1L, result.LabelCounts["project"]);
+            var full = await exporter.ExportAsync(
+                "db", "graph", "vertices", Path.Combine(root, "uninterrupted"),
+                (skip, count) => Task.FromResult(new GremlinQueryPage(
+                    rows.Skip(skip).Take(count).ToArray(), 1)),
+                row => GremlinRecoveryFormat.NormalizeVertex(row, "pk"));
+            for (var index = 0; index < full.Files.Length; index++)
+            {
+                CollectionAssert.AreEqual(
+                    await GzipJsonLines.ReadAsync(full.Files[index].LocalPath),
+                    await GzipJsonLines.ReadAsync(result.Files[index].LocalPath));
+            }
         }
         finally
         {

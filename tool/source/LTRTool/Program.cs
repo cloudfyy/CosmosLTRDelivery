@@ -46,11 +46,21 @@ try
                 restoreCloud, restoreCredential, restoreConfiguration.MaxRuPerSecond, restoreLogger);
             var restoreSource = new BlobRecoverySetSource(
                 restoreConfiguration.Source, restoreCredential, restoreConfiguration.Resume);
-            var plan = await new RestoreApplication(
-                    restoreConfiguration, restoreSource, restoreTarget, restoreLogger)
-                .RunAsync(cancellation.Token);
-            Console.WriteLine(JsonSerializer.Serialize(plan, LtrJson.Options));
-            exitCode = plan.Status == "Ready" ? 0 : 2;
+            var application = new RestoreApplication(
+                restoreConfiguration, restoreSource, restoreTarget, restoreLogger);
+            if (restoreOptions.Mode == RestoreMode.Apply)
+            {
+                using var writer = restoreTarget.CreateWriter(restoreConfiguration, restoreLogger);
+                var result = await application.RunApplyAsync(writer, cancellation.Token);
+                Console.WriteLine(JsonSerializer.Serialize(result, LtrJson.Options));
+                exitCode = result.Status == "Completed" ? 0 : 2;
+            }
+            else
+            {
+                var plan = await application.RunAsync(cancellation.Token);
+                Console.WriteLine(JsonSerializer.Serialize(plan, LtrJson.Options));
+                exitCode = plan.Status == "Ready" ? 0 : 2;
+            }
         }
         finally
         {

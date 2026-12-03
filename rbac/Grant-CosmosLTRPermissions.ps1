@@ -206,11 +206,12 @@ if ($Api -eq 'NoSql') {
         )
     }
 } else {
+    $gremlinReadOnlyRoleName = "Cosmos LTR Gremlin Read-Only Key Reader - $ResourceGroupName"
     $keyRole = New-OrGet-CustomRole `
-        -RoleName "Cosmos LTR Gremlin Key Reader - $ResourceGroupName" `
-        -Description "Read the Gremlin account key required by the Cosmos DB Gremlin API." `
+        -RoleName $gremlinReadOnlyRoleName `
+        -Description "Read only the Gremlin account read-only keys for LTR export." `
         -Actions @(
-            'Microsoft.DocumentDB/databaseAccounts/listKeys/action'
+            'Microsoft.DocumentDB/databaseAccounts/readonlykeys/action'
         )
     Add-RoleAssignment -Role $keyRole.Id -Scope $accountId
 }
@@ -226,6 +227,6 @@ if ($Api -eq 'NoSql') {
     DataAccessRole = if ($Api -eq 'NoSql') {
         'Cosmos DB Built-in Data Reader'
     } else {
-        "Cosmos LTR Gremlin Key Reader - $ResourceGroupName"
+        $gremlinReadOnlyRoleName
     }
 } | ConvertTo-Json -Depth 5

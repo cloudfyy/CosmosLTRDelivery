@@ -5,24 +5,23 @@ using Serilog;
 
 namespace CosmosLab.LTRTool;
 
-public sealed class RestorePlanBuilder(
-    RecoverySetReader sourceReader,
+internal sealed class RestorePlanBuilder(
     IRestoreTargetReader targetReader,
     ILogger logger)
 {
     public async Task<RestorePlan> BuildAsync(
         RestoreConfiguration configuration,
+        ValidatedRecoverySet recoverySet,
+        RestoreDataInspector inspector,
         string workRoot,
         string restoreId,
+        bool forApply,
         CancellationToken cancellationToken = default)
     {
-        configuration.Validate();
         cancellationToken.ThrowIfCancellationRequested();
         var findings = new List<RestoreFinding>();
         var resources = new List<RestoreResourcePlan>();
         var selected = new List<ContainerRecoveryMetadata>();
-        var recoverySet = await sourceReader.ReadAsync(
-            configuration, Path.Combine(workRoot, "source"), cancellationToken);
         var manifest = recoverySet.Manifest;
         var api = Enum.Parse<LtrApi>(manifest.SourceApi);
         if (string.Equals(configuration.Source.Account, configuration.Target.AccountName,
@@ -32,43 +31,38 @@ public sealed class RestorePlanBuilder(
                 "This planning stage requires a separate target account to prevent accidental in-place recovery."));
         }
 
-        using (var inspector = new RestoreDataInspector(
-            Path.Combine(workRoot, "analysis", "identities.db"),
-            logger.ForContext("stage", "sourceValidation")))
+        foreach (var mapping in configuration.Target.Containers.OrderBy(
+            mapping => mapping.Key, StringComparer.Ordinal))
         {
-            foreach (var mapping in configuration.Target.Containers.OrderBy(
-                mapping => mapping.Key, StringComparer.Ordinal))
+            var matches = manifest.Containers.Where(container =>
+                container.Container == mapping.Key).ToArray();
+            if (matches.Length != 1)
             {
-                var matches = manifest.Containers.Where(container =>
-                    container.Container == mapping.Key).ToArray();
-                if (matches.Length != 1)
+                findings.Add(new RestoreFinding("Error", "SourceSelectionInvalid",
+                    "A selected source container/graph is missing or ambiguous across databases.", mapping.Key));
+                continue;
+            }
+            var container = matches[0];
+            try
+            {
+                var data = await inspector.InspectAsync(recoverySet, container, cancellationToken);
+                selected.Add(container);
+                resources.Add(new RestoreResourcePlan(
+                    container.Database, container.Container, mapping.Value, data.PartitionKeyPaths,
+                    data.BaseRecords, data.DeltaRecords, data.ExpectedDocuments,
+                    data.Vertices, data.Edges, null));
+                if (data.HasExpiringTtl)
                 {
-                    findings.Add(new RestoreFinding("Error", "SourceSelectionInvalid",
-                        "A selected source container/graph is missing or ambiguous across databases.", mapping.Key));
-                    continue;
+                    findings.Add(new RestoreFinding("Error", "TtlPolicyRequired",
+                        "Expiring TTL requires an explicit preservation/reset policy before restore execution.",
+                        mapping.Key));
                 }
-                var container = matches[0];
-                try
-                {
-                    var data = await inspector.InspectAsync(recoverySet, container, cancellationToken);
-                    selected.Add(container);
-                    resources.Add(new RestoreResourcePlan(
-                        container.Database, container.Container, mapping.Value, data.PartitionKeyPaths,
-                        data.BaseRecords, data.DeltaRecords, data.ExpectedDocuments,
-                        data.Vertices, data.Edges, null));
-                    if (data.HasExpiringTtl)
-                    {
-                        findings.Add(new RestoreFinding("Error", "TtlPolicyRequired",
-                            "Expiring TTL requires an explicit preservation/reset policy before restore execution.",
-                            mapping.Key));
-                    }
-                }
-                catch (InvalidDataException error)
-                {
-                    findings.Add(new RestoreFinding("Error", "SourceNotRecoverable",
-                        error.Message, mapping.Key));
-                    logger.Error(error, "Recovery data is not safely restorable. Container={Container}", mapping.Key);
-                }
+            }
+            catch (InvalidDataException error)
+            {
+                findings.Add(new RestoreFinding("Error", "SourceNotRecoverable",
+                    error.Message, mapping.Key));
+                logger.Error(error, "Recovery data is not safely restorable. Container={Container}", mapping.Key);
             }
         }
         var sourceValidated = !findings.Any(finding =>
@@ -119,8 +113,11 @@ public sealed class RestorePlanBuilder(
             findings.Add(new RestoreFinding("Warning", "OverwriteExplicitlyRequested",
                 "Upsert is recorded as future whole-record replacement intent; extra target data is not deleted. Per-record conflicts and concurrent target writes are not simulated."));
         }
-        findings.Add(new RestoreFinding("Warning", "PlanOnly",
-            "This command performs read-only preflight. Apply, schema creation, overwrite execution, and resume execution are not implemented."));
+        findings.Add(forApply
+            ? new RestoreFinding("Warning", "CreateOnlyApply",
+                "Apply only creates records. Use a separate, isolated target with no other writers.")
+            : new RestoreFinding("Warning", "PlanOnly",
+                "Plan is read-only. Use explicit --mode Apply for CreateOnly execution on an isolated empty target."));
         var blocked = findings.Any(finding => finding.Severity == "Error");
         foreach (var finding in findings)
         {

@@ -259,7 +259,7 @@ The identity requires:
 | --- | --- | --- |
 | NoSQL database | `Cosmos DB Built-in Data Reader` | Read items and initialize NoSQL metadata. |
 | NoSQL account | Custom Cosmos LTR NoSQL metadata reader | Read account/database/container and throughput metadata through ARM. |
-| Gremlin account | Custom Gremlin key reader (`databaseAccounts/listKeys/action`) | Gremlin API has no native Microsoft Entra data-plane authentication. |
+| Gremlin account | Custom Gremlin read-only key reader (`databaseAccounts/readonlykeys/action`) | Gremlin API has no native Microsoft Entra data-plane authentication. |
 | Gremlin account | Custom Cosmos LTR Gremlin metadata reader | Read account/database/graph and throughput metadata through ARM. |
 | Backup Blob container | `Storage Blob Data Contributor` | Upload, verify, mark complete, reuse, and delete expired Recovery Sets. |
 | Audit log Blob container | `Storage Blob Data Contributor` | Create, append to, and seal per-run audit JSONL blobs. |
@@ -459,7 +459,7 @@ The related byte and count limits operate at different layers:
 | Source query page | `noSqlPageSize` / `gremlinPageSize` | Number of items or graph records requested from Cosmos. The SDK or service can return fewer records than requested; this is not a byte limit. |
 | Local GZIP checkpoint | `noSqlMaxPageBytesMiB` / `gremlinMaxPageBytesMiB` | Target uncompressed UTF-8 JSONL bytes per resumable checkpoint file. Records remain whole; an unusually large single record can exceed the target and is logged. Compressed `.gz` size is normally smaller and is not the control boundary. |
 | Blob transfer | `transferBlockSizeMiB` | Backup: Worker-to-Blob committed/uncommitted block size. Restore: Blob-to-Worker ranged download buffer. It does not change the Cosmos item or source-page limits. |
-| Target writes | `restore.resume.writeConcurrency` | Future Apply-only Worker-to-Cosmos request concurrency. It is not used by read-only Plan and remains separate from the RU budget. |
+| Target writes | `restore.resume.writeConcurrency` | Reserved for future parallel writes. CreateOnly Apply writes sequentially under `restore.maxRuPerSecond`. |
 
 NoSQL splits one SDK response into one or more GZIP checkpoint files at record
 boundaries. The continuation token advances atomically only after every chunk
@@ -490,6 +490,13 @@ under `.leases/cosmos-ltr/.../operation.json`, a `STAGING` marker, and uncommitt
 Block Blob blocks under the deterministic `.staging` prefix. Azure expires
 uncommitted blocks after seven days; an expired upload is simply restaged by
 block from the unchanged local file.
+
+After staging is verified, publication uses an Azure Storage server-side copy
+within the same container. The copy pins the staging ETag and checks the final
+copy status, size, and upload hash metadata before publishing `COMPLETED`.
+Retry can reuse a finished copy or wait for a pending copy from the same
+staging path; the worker does not send the file bytes again. This uses the
+existing managed identity and does not require public access, keys, or a SAS.
 
 Failed backup attempts retain local pages and Blob progress for the next run
 with the same account, backup ID, selected resources, cloud and Storage target.
@@ -526,8 +533,10 @@ endpoint through private DNS/private endpoint. Set `ReplicaRequired` to `false`
 for LRS, ZRS, or GRS where the secondary read endpoint is not available.
 
 Do not put keys, Storage SAS tokens, or connection strings in the configuration.
-The tool uses Microsoft Entra managed identity. Gremlin obtains the account key
-through ARM `listKeys` at runtime and keeps it in process memory.
+The tool uses Microsoft Entra managed identity. Gremlin export obtains the
+read-only key through ARM `readonlykeys` and keeps it in process memory.
+For an existing deployment, grant the new read-only role before upgrading;
+review and revoke the old `listKeys` assignment if it was only used for export.
 
 ### 7.2 Local and Blob audit logs
 
@@ -906,7 +915,11 @@ Gremlin export:
   response can produce multiple normalized GZIP checkpoint parts.
 - Extracts both edge endpoints with labels and partition keys.
 - Resumes only verified compressed parts. The SQLite checkpoint records the next
-  offset and label totals; a missing/corrupt part restarts that graph stream.
+  offset and label totals. Missing cursors, noncontiguous parts or disagreed
+  counts restart only that graph stream rather than appending to orphan parts.
+  Resume requires a static source graph. The local restart tests compare
+  recovered records with an uninterrupted export; they do not prove that the
+  service returns offsets in the same order on a particular Azure account.
 - Before uploading backup files, streams the local vertex and edge parts through
   the same disk-backed identity index used by restore planning. Duplicate
   identities, missing or mismatched edge endpoints, invalid records, and count
@@ -972,10 +985,10 @@ mode. Delete events include identity and
 operation metadata, not the previous item value. LTRTool's backup/checksum format
 preserves the raw AVD `current`/`metadata` envelope in each sealed Change Feed
 file. The manifest records the per-container mode, and restore planning rejects
-malformed or unsupported operation envelopes. For AVD input, the read-only
-restore planner replays create, replace, and delete identities in order to
-validate the expected post-replay item count. Actual target writes, including
-Cosmos `DeleteItem` replay, remain blocked until restore `Apply` is implemented.
+malformed or unsupported operation envelopes. For AVD input, the restore planner
+replays create, replace, and delete identities in order. `Apply` materializes
+the final documents locally and creates only those documents in the empty
+target; it never sends Cosmos `DeleteItem` calls.
 
 ### 14.2 NoSQL backup consistency
 
@@ -1030,18 +1043,19 @@ recorded Change Feed modes and positions.
 | 403 from Cosmos `offers` or throughput reads | Assign the custom metadata-reader role to the Hybrid Worker identity. |
 | 403 from Blob | Assign `Storage Blob Data Contributor` at the relevant backup and audit-container scopes. |
 | `Audit logging flush failed` | Restore audit-container access/network connectivity; review the retained local `.ltr-logs` JSONL file and rerun. |
-| Gremlin 401/403 | Verify `listKeys/action` on the Gremlin account and private Gremlin DNS. |
+| Gremlin export 401/403 | Verify `readonlykeys/action` on the Gremlin account and private Gremlin DNS. |
 | Secondary DNS failure | Set `ReplicaRequired=false`, or repair the RAGRS `blob_secondary` private endpoint/DNS. |
 | 429s or slow export | Lower `MaxRuPerSecond` and `Parallelism`; confirm `Retry-After` is not missing. |
 | Same-month rerun does not create a new set | Expected: the existing completed set is revalidated and reused. |
 
-## 17. Read-only restore planning
+## 17. Restore planning and CreateOnly execution
 
-The `restore` command currently implements **Plan only**. It does not create
-databases/containers, write or delete target data, change policies/throughput,
-modify backup blobs, or execute an overwrite. `--mode Apply` is rejected before
-configuration loading or Azure access. There is no restore Automation Runbook
-yet; run the command directly on the prepared worker.
+**Plan** is the default and is read-only. Explicit **Apply** runs the same
+preflight and then creates records in pre-created, empty targets in a separate,
+isolated account. It requires `CreateOnly`. Neither mode creates resources,
+changes policies or throughput, modifies backup blobs, or overwrites or deletes
+target data. Run the command directly on the prepared worker; there is no
+restore Automation Runbook.
 
 ### 17.1 Configuration
 
@@ -1058,20 +1072,21 @@ Restore settings are nested under the root `restore` property:
 | `source.blobEndpoint`, `source.container` | Read-only access to the existing backup Blob container. |
 | `source.account`, `source.month` | Select `cosmos-ltr/<account>/<yyyy-mm>/`; the completed manifest determines the API. |
 | `target.accountResourceId`, `target.database` | Existing target account and database in the same Azure cloud. This stage requires a different account from the source. |
-| `target.containers` | Explicit source-container-to-target-container or source-graph-to-target-graph mappings. Only mapped resources are planned; ambiguous source names across databases are blocked. |
-| `writeMode` | `CreateOnly` requires an empty target. `Upsert` records explicit future whole-record replacement intent and permits planning a nonempty target; it does not execute writes or simulate every item conflict. |
-| `workingDirectory` | Local restore cache, disk-backed identity index, and JSON plan root. Defaults to `cosmos-ltr-restore` under the OS temporary directory. |
-| `maxRuPerSecond` | Budget for target data-read preflight, using the existing request-charge throttle. |
-| `resume.enabled` | Reserved restore checkpoint switch. Plan mode is always read-only and does not yet persist a reusable download/write checkpoint. |
-| `resume.stateDirectory` | Reserved safe path, relative to `workingDirectory`, for a future Apply checkpoint. Plan mode uses a unique per-plan directory instead. |
+| `target.containers` | Explicit source-to-target container or graph mappings. Ambiguous source names across databases are blocked. |
+| `writeMode` | `CreateOnly` requires an empty target and is the only mode accepted by Apply. `Upsert` permits planning a nonempty target; it does not execute writes or simulate every item conflict. |
+| `workingDirectory` | Local restore cache, disk-backed identity index, and JSON reports. Defaults to `cosmos-ltr-restore` under the OS temporary directory. |
+| `maxRuPerSecond` | Budget for target preflight, Apply writes, and readback using the shared request-charge throttle. |
+| `resume.enabled` | Reserved. Restore does not persist reusable download or write checkpoints. |
+| `resume.stateDirectory` | Reserved safe path relative to `workingDirectory`. Each run uses a unique directory. |
 | `resume.transferBlockSizeMiB` | Blob range-download buffer used while the selected Recovery Set is downloaded. Valid range: 1-256 MiB; default `32`. |
-| `resume.leaseDurationSeconds` | Reserved operation-lease duration for future Apply execution. Valid range: 15-60 seconds; default `60`. |
-| `resume.writeConcurrency` | Reserved Worker-to-Cosmos write concurrency for future Apply execution. Valid range: 1-64; default `4`. It is validated now but not used by Plan. |
+| `resume.leaseDurationSeconds` | Reserved operation-lease duration for a future resumable restore. Valid range: 15-60 seconds; default `60`. |
+| `resume.writeConcurrency` | Reserved Worker-to-Cosmos request concurrency. Valid range: 1-64; default `4`. Apply creates records sequentially. |
 
 Target databases and containers/graphs must already exist. Planning checks
 partition-key paths/kind/version, unique-key policy, and default TTL; indexing
-differences are warnings and are never changed automatically. Actual restore
-execution will require a fresh preflight because target state can change.
+differences are warnings and are never changed automatically. Apply always
+reruns preflight, including the empty-target checks. Keep the target isolated
+from applications and other restore jobs throughout Apply.
 
 ### 17.2 Permissions and storage
 
@@ -1085,22 +1100,27 @@ Use the existing private endpoints/DNS and a dedicated managed identity:
   `Microsoft.DocumentDB/databaseAccounts/readonlykeys/action`. The planner
   obtains a read-only key in memory and only issues read traversals.
 
-Planning does not need target data-write or schema-write permissions, and it
-does not validate that future execution write permissions have been granted.
+Planning does not need target data-write permissions. In addition to preflight
+permissions, Apply needs NoSQL data-plane item-create and query rights scoped to
+the target containers (for example a scoped `Cosmos DB Built-in Data Contributor`).
+Gremlin Apply needs `Microsoft.DocumentDB/databaseAccounts/listKeys/action`
+on the isolated target account to obtain a writable key. Do not assign that
+permission to the backup exporter, which needs only a read-only key.
 
-The plan downloads and verifies the entire selected monthly Recovery Set, even
+Preflight downloads and verifies the entire selected monthly Recovery Set, even
 when only some resources are mapped. Allow space for the downloaded files and
 the SQLite identity index. NoSQL documents and Gremlin identities are inspected
 using streaming GZIP reads and a disk-backed index rather than loading all
 records into memory. `resume.transferBlockSizeMiB` controls the Azure Blob
-stream's ranged-download buffer. Download offsets and completed-file checkpoints
-are not persisted yet because Apply/resume execution has not been implemented;
-rerunning Plan therefore downloads into a new plan directory.
+stream's ranged-download buffer. Apply also stores prepared records in the
+local SQLite index before writing; allow space for the uncompressed records
+and database overhead. Apply removes its temporary index when the run exits
+normally. Download offsets and completed-file checkpoints are not persisted.
 
 The cache contains backup data and identifiers. Restrict its parent-directory
-ACL on Windows; new per-plan directories use owner-only permissions on Linux.
-Files are retained after success, failure, or cancellation for inspection.
-Review and remove the specific per-plan cache when it is no longer needed.
+ACL on Windows; new per-run directories use owner-only permissions on Linux.
+Downloaded files and reports are retained for inspection. Review and remove
+the specific run directory when it is no longer needed.
 
 ### 17.3 Run and inspect
 
@@ -1110,23 +1130,35 @@ dotnet /opt/cosmos-ltr/publish/LTRTool/LTRTool.dll restore \
   --mode Plan
 ```
 
-The command prints the JSON plan and saves
+Plan prints the JSON plan and saves
 `<workingDirectory>/restore-<timestamp>-<id>/plan.json`. The report includes the
 source manifest SHA-256, source/target bindings, record counts, metadata checks,
-warnings/errors, and `dataWritten: false`.
+warnings/errors, and `dataWritten: false`. To execute against the validated
+empty targets, run the same command with `--mode Apply`. Apply creates all
+vertices of each Gremlin graph before creating its edges, preserving the
+vertex and edge IDs and partition-qualified endpoint lookups. Its readback
+checks the document or vertex/edge counts before reporting `Completed`.
+Apply retains the preflight plan and a separate `apply.json` with the number
+of confirmed creates, verified resources, and whether writes were attempted.
+Counts alone do not verify every value or application query.
 
-- Exit `0`: `Ready` means this read-only preflight passed, **not** that data was
-  restored or that execution is available.
+- Exit `0`: `Ready` is a passed read-only plan; `Completed` is a completed and
+  count-verified Apply.
 - Exit `2`: `Blocked` or invalid command arguments.
 - Exit `1`: failed operation, such as a missing/corrupt backup or denied access.
 - Exit `130`: cancelled; the staging cache is retained.
+
+If Apply fails or is cancelled after `writesStarted` is true, the target can
+contain partial data even if no successful response was acknowledged. Apply
+does not roll back or resume into that target. Inspect the report and use a
+fresh empty target for the next attempt.
 
 Structured Serilog events include `restoreId`, stage, file progress, counts, and
 failure reasons. They are emitted to the console, the configured local audit
 JSONL file, and the configured Blob audit container. The JSON plan remains a
 restore decision report, not a runtime-log sink.
 
-### 17.4 Format limits and next phase
+### 17.4 Format and execution limits
 
 - Only schema-v2 completed Recovery Sets are accepted. Schema v1 is rejected;
   missing completion
@@ -1140,11 +1172,30 @@ restore decision report, not a runtime-log sink.
   before edges, vertex/edge label counts, endpoint partition keys, and endpoint
   references. Missing, duplicate, or contradictory identities and unsupported
   wire shapes are blocked rather than guessed.
+- Gremlin Apply restores supported scalar vertex properties, list-cardinality
+  vertex values and their meta-properties. Edge properties must have a single
+  scalar value (directly or in a singleton `valueMap` array). Unsupported write
+  shapes are rejected before creating records.
 - Expiring TTL data is blocked until an explicit preservation/reset policy is
   designed. Unsupported partition-path syntax is also blocked.
-- Upsert execution, field-level merge semantics, target concurrency control,
-  resumable writes, post-write verification, and restore Automation orchestration
-  remain for the execution phase. Extra target data will not be implicitly deleted.
+- Upsert, field-level merge, concurrent restores, resumable writes, and restore
+  Automation orchestration are not implemented. Platform-managed NoSQL fields
+  (`_rid`, `_self`, `_etag`, `_attachments`, `_ts`) are not copied as user data.
+
+### 17.5 Isolated Azure restore drill
+
+1. Select a completed backup and create a separate, empty target with matching
+   partitioning and policies. Give a dedicated test identity the permissions
+   above and prevent other writers. Run `Plan` and inspect the source/target
+   bindings and expected counts.
+2. Run `Apply` with the same configuration. Require `Completed` in `apply.json`
+   and confirm every mapped resource was verified. Independently point-read
+   selected NoSQL identities and values (including an AVD delete test) or run
+   partition-qualified Gremlin traversals to verify vertices, edge endpoints and
+   properties. Compare critical queries against the expected data.
+3. Keep the plan and Apply report separate from the backup's checksum report.
+   Record the Azure cloud, SDK version, and drill results. Dispose of the test
+   target using its own approved cleanup procedure.
 
 Local regression checks (no Azure resources are contacted):
 
@@ -1159,7 +1210,7 @@ Pester after building Release; they require PowerShell 7.6 to load .NET 10 assem
 ## 18. Not included
 
 - Provisioning Cosmos DB, Storage, Automation, VM, VNet, or private endpoints.
-- Actual restore writes from Recovery Sets (only read-only planning is implemented).
+- Restore overwrite, rollback, and write resumption.
 - Continuous incremental backup.
 - Rehydration of Archive-tier data.
 - Recovery of networking, RBAC, or VM state.
