@@ -89,17 +89,30 @@ public sealed class RestorePlanBuilder(
         var targetValidated = canReadTarget &&
             findings.Skip(targetFindingsStart).All(finding => finding.Severity != "Error");
 
-        var allVersionsDeletesSealed = api == LtrApi.NoSql &&
-            recoverySet.Manifest.Containers.All(container =>
+        if (api == LtrApi.NoSql)
+        {
+            var allVersionsDeletesSealed = manifest.Containers.All(container =>
                 container.ChangeFeedSealed &&
                 container.ChangeFeedMode == "AllVersionsAndDeletes");
-        findings.Add(allVersionsDeletesSealed
-            ? new RestoreFinding("Warning", "NonAtomicSnapshot",
-                "All Versions and Deletes captures create, replace, and delete events. Each Feed Range is sealed, but the recovery set is not an account-wide transactional snapshot.")
-            : new RestoreFinding("Warning", "NotPointInTimeRestore",
-                api == LtrApi.NoSql
-                    ? "LatestVersion Change Feed does not capture deletes. Replay represents the exported dataset, not an exact point-in-time snapshot."
-                    : "Schema-v2 paged vertex/edge export is not a transactional graph snapshot."));
+            var coverage = manifest.ChangeFeedPositions.Length == 0
+                ? "NoSQL full export was not sealed with Change Feed."
+                : "Change Feed positions are independent per-range cursors.";
+            if (manifest.Containers.Any(container => container.ChangeFeedMode == "LatestVersion"))
+            {
+                coverage += " LatestVersion does not capture deletes.";
+            }
+            findings.Add(allVersionsDeletesSealed
+                ? new RestoreFinding("Warning", "NonAtomicSnapshot",
+                    "All Versions and Deletes captures create, replace, and delete events. " +
+                    "Each Feed Range is sealed independently; the recovery set is not a shared point-in-time snapshot.")
+                : new RestoreFinding("Warning", "NotPointInTimeRestore",
+                    $"{coverage} Replay represents the exported dataset, not an exact point-in-time snapshot."));
+        }
+        else
+        {
+            findings.Add(new RestoreFinding("Warning", "NotPointInTimeRestore",
+                "Schema-v2 paged vertex/edge export is not a transactional graph snapshot."));
+        }
         if (configuration.WriteMode == RestoreWriteMode.Upsert)
         {
             findings.Add(new RestoreFinding("Warning", "OverwriteExplicitlyRequested",

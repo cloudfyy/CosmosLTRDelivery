@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -75,6 +76,68 @@ public sealed class RestorePlanTests
             finding.Code == "NotPointInTimeRestore"));
         Assert.IsTrue(plan.Findings.Any(finding =>
             finding.Code == "NonAtomicSnapshot"));
+    }
+
+    [TestMethod]
+    [DataRow(NoSqlChangeFeedMode.AllVersionsAndDeletes, "PerFeedRange", "NonAtomicSnapshot")]
+    [DataRow(NoSqlChangeFeedMode.LatestVersion, "PerFeedRange", "NotPointInTimeRestore")]
+    [DataRow(null, "None", "NotPointInTimeRestore")]
+    public async Task NoSqlManifestRecordsActualChangeFeedBoundariesWithoutClaimingPointInTime(
+        NoSqlChangeFeedMode? mode, string expectedBoundary, string expectedWarning)
+    {
+        using var fixture = PlanFixture.NoSql(
+            ["""{"id":"a","pk":"one"}"""],
+            mode is null ? null : [],
+            changeFeedMode: mode ?? NoSqlChangeFeedMode.LatestVersion);
+        var original = fixture.Manifest;
+        original.AccountMetadata["consistency"] = "Strong";
+
+        fixture.RecordBackupConsistency();
+
+        Assert.IsFalse(original.AccountMetadata.ContainsKey("backupConsistency"));
+        using var document = JsonDocument.Parse(fixture.Source.Files["manifest.json"]);
+        var root = document.RootElement;
+        var account = root.GetProperty("accountMetadata");
+        Assert.AreEqual("Strong", account.GetProperty("consistency").GetString());
+        var contract = account.GetProperty("backupConsistency");
+        Assert.AreEqual("ConfiguredAccount", contract.GetProperty("source").GetString());
+        Assert.AreEqual(expectedBoundary, contract.GetProperty("changeFeedBoundary").GetString());
+        Assert.IsFalse(contract.GetProperty("isPointInTimeSnapshot").GetBoolean());
+        var positions = root.GetProperty("changeFeedPositions");
+        if (mode is null)
+        {
+            Assert.AreEqual(0, positions.GetArrayLength());
+        }
+        else
+        {
+            var position = positions.EnumerateArray().Single();
+            Assert.AreEqual("range", position.GetProperty("feedRange").GetString());
+            Assert.AreEqual("start", position.GetProperty("startContinuationToken").GetString());
+            Assert.AreEqual("end", position.GetProperty("endContinuationToken").GetString());
+        }
+        Assert.Contains("point-in-time snapshot", fixture.Manifest.Validation.Warnings.Single(),
+            StringComparison.Ordinal);
+        var audit = fixture.Events.Events.Single();
+        Assert.AreEqual(new ScalarValue("Strong"), audit.Properties["AccountDefaultReadConsistency"]);
+        Assert.AreEqual(new ScalarValue(expectedBoundary), audit.Properties["ChangeFeedBoundary"]);
+        Assert.AreEqual(new ScalarValue(positions.GetArrayLength()), audit.Properties["SealedRangeCount"]);
+
+        var plan = await fixture.RunAsync();
+
+        Assert.AreEqual("Ready", plan.Status);
+        var finding = plan.Findings.Single(item => item.Code == expectedWarning);
+        if (mode is null)
+        {
+            Assert.Contains("not sealed with Change Feed", finding.Message, StringComparison.Ordinal);
+        }
+        else if (mode == NoSqlChangeFeedMode.LatestVersion)
+        {
+            Assert.Contains("does not capture deletes", finding.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains("sealed independently", finding.Message, StringComparison.Ordinal);
+        }
     }
 
     [TestMethod]
@@ -653,6 +716,9 @@ internal sealed class PlanFixture : IDisposable
         Source.Files["manifest.json"] = JsonSerializer.SerializeToUtf8Bytes(manifest, LtrJson.Options);
     }
 
+    public void RecordBackupConsistency() =>
+        ReplaceManifest(RecoverySetFinalizer.RecordBackupConsistency(Manifest, logger));
+
     public Task<RestorePlan> RunAsync() =>
         new RestoreApplication(Configuration, Source, Target, logger).RunAsync();
 
@@ -763,6 +829,6 @@ internal sealed class RecordingTargetReader(JsonObject metadata) : IRestoreTarge
 
 internal sealed class RecordingLogSink : ILogEventSink
 {
-    public List<LogEvent> Events { get; } = [];
-    public void Emit(LogEvent logEvent) => Events.Add(logEvent);
+    public ConcurrentQueue<LogEvent> Events { get; } = new();
+    public void Emit(LogEvent logEvent) => Events.Enqueue(logEvent);
 }

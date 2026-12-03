@@ -66,7 +66,7 @@ public sealed class RecoverySetFinalizer
         stagedFiles.Add(await FileIntegrity.CreateRecordAsync(
             "checksums.json", workRoot, 1, 0, cancellationToken));
 
-        var validation = new RecoveryValidation(
+        var initialValidation = new RecoveryValidation(
             ItemCountsValid: true,
             ChecksumsValid: true,
             SampleQueriesValid: true,
@@ -80,7 +80,7 @@ public sealed class RecoverySetFinalizer
             startedUtc,
             DateTimeOffset.UtcNow,
             stagedFiles,
-            validation,
+            initialValidation,
             new ReplicationValidation(
                 options.RequireReplica,
                 export.Target.ReplicaBlobEndpoint is null ? "NotConfigured" : "Pending",
@@ -89,9 +89,9 @@ public sealed class RecoverySetFinalizer
                 0,
                 null),
             status: "Staging");
-        validation = await RecoverySetValidator.ValidateAsync(
+        var validation = await RecoverySetValidator.ValidateAsync(
             manifest, stagedFiles, workRoot, logger, cancellationToken);
-        manifest = manifest with { Validation = validation };
+        manifest = RecordBackupConsistency(manifest with { Validation = validation }, logger);
         var manifestPath = Path.Combine(workRoot, "manifest.json");
         await WriteManifestAsync(manifestPath, manifest, cancellationToken);
         stagedFiles.Add(await FileIntegrity.CreateRecordAsync(
@@ -108,19 +108,16 @@ public sealed class RecoverySetFinalizer
             options.RequireReplica,
             TimeSpan.FromMinutes(10),
             cancellationToken);
-        var completedValidation = validation with { ReplicaValidated =
-            !options.RequireReplica || replicaValidation.Status == "Verified" };
-        var completedManifest = BuildManifest(
-            options,
-            export,
-            location,
-            startedUtc,
-            DateTimeOffset.UtcNow,
-            stagedFiles.Where(file =>
-                file.RelativePath is not ("manifest.json")).ToArray(),
-            completedValidation,
-            replicaValidation,
-            status: "Completed");
+        var completedManifest = manifest with
+        {
+            SealTimeUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+            Validation = manifest.Validation with
+            {
+                ReplicaValidated = !options.RequireReplica || replicaValidation.Status == "Verified"
+            },
+            Replication = replicaValidation,
+            Status = "Completed"
+        };
         await WriteManifestAsync(manifestPath, completedManifest, cancellationToken);
         var finalManifestFile = await FileIntegrity.CreateRecordAsync(
             "manifest.json", workRoot, 1, 0, cancellationToken);
@@ -171,6 +168,43 @@ public sealed class RecoverySetFinalizer
             DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             location.ManifestPath,
             location.ChecksumsPath);
+    }
+
+    internal static RecoveryManifest RecordBackupConsistency(RecoveryManifest manifest, ILogger logger)
+    {
+        if (manifest.SourceApi != nameof(LtrApi.NoSql))
+        {
+            return manifest;
+        }
+
+        var hasRangeBoundaries = manifest.ChangeFeedPositions.Length != 0;
+        var changeFeedBoundary = hasRangeBoundaries ? "PerFeedRange" : "None";
+        var accountMetadata = manifest.AccountMetadata.DeepClone().AsObject();
+        accountMetadata["backupConsistency"] = new JsonObject
+        {
+            ["source"] = "ConfiguredAccount",
+            ["changeFeedBoundary"] = changeFeedBoundary,
+            ["isPointInTimeSnapshot"] = false
+        };
+        var warning = hasRangeBoundaries
+            ? "NoSQL Change Feed positions are independent range boundaries, not a shared point-in-time snapshot."
+            : "NoSQL full export was not sealed with Change Feed and is not a point-in-time snapshot.";
+
+        logger.Information(
+            "NoSQL backup consistency recorded. SourceAccount={SourceAccount} " +
+            "AccountDefaultReadConsistency={AccountDefaultReadConsistency} " +
+            "ChangeFeedBoundary={ChangeFeedBoundary} SealedRangeCount={SealedRangeCount}",
+            manifest.SourceAccount, accountMetadata["consistency"]?.GetValue<string>(),
+            changeFeedBoundary, manifest.ChangeFeedPositions.Length);
+
+        return manifest with
+        {
+            AccountMetadata = accountMetadata,
+            Validation = manifest.Validation with
+            {
+                Warnings = [.. manifest.Validation.Warnings, warning]
+            }
+        };
     }
 
     private static RecoveryManifest BuildManifest(

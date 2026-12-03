@@ -832,8 +832,8 @@ Responses that need no delay do not produce throttle events.
 NoSQL export:
 
 - Uses low-priority queries.
-- Limits Feed Range parallelism.
-- Applies a token bucket keyed to consumed request units.
+- Shares the configured parallelism and RU token bucket between full-scan
+  pages and Change Feed reads.
 - Honors the Cosmos SDK 429 retry policy and SDK `Retry-After` handling.
 - Persists Feed Range continuation tokens after each GZIP page.
 - Uses configured `noSqlPageSize` and splits one SDK response at
@@ -854,15 +854,24 @@ NoSQL export:
   record identities, replay create/replace/delete identities, and verify delta
   counts against the recorded Change Feed positions.
 
+For each NoSQL container, LTRTool collects Change Feed pages while full scans
+are running. An HTTP 304 during the scan saves progress and pauses only that
+range for five seconds before polling again. It does not seal the range. When
+all of the container's full scans finish, the tool stops the scan-time pollers
+and starts final catch-up from each range's last durable cursor. Only an HTTP
+304 in this final phase seals a range, and export waits for every range to seal.
+If either the full scan or the collector fails, the other is canceled and
+durable progress is retained when resume is enabled.
+
 `--change-feed-catch-up-seconds` (runbook `ChangeFeedCatchUpSeconds`, default
 300) provides separate per-range budgets for Change Feed initialization before
-the full scan and catch-up after it. Initialization starts its timer after
-checking saved progress and applies the deadline to SDK reads, RU waits, and
-page processing until it accepts HTTP 304. If initialization times out, the
-export fails without publishing, and its log reports the affected range and
-last checkpointed progress. With resume enabled, retry with the same backup ID
-and month to continue from the last verified cursor. Caller cancellation is
-reported separately. A value of `0` disables both stages only in `LatestVersion`.
+the full scan and final catch-up after it. Both apply their deadlines to SDK
+reads, RU waits, and page processing. Scan-time polling is not charged to the
+final catch-up deadline. If either deadline expires, the export fails without
+publishing, and its log reports the affected range and last checkpointed
+progress. With resume enabled, retry with the same backup ID and month to
+continue from the last verified cursor. Caller cancellation is reported
+separately. A value of `0` disables Change Feed only in `LatestVersion`.
 
 Generated NoSQL container metadata sets `sampleQueryValidationMode` to
 `LiveSourceObservation`; this is not a configuration option. Its sample-query
@@ -881,6 +890,10 @@ without deleting its baseline or replacing its cursor. Initialization can
 restart only before binding and before any dependent data progress. Completed
 Recovery Sets and their schema-v2 readers are unaffected. Resume logs identify
 the database, container, range, and rejection reason, never continuation tokens.
+Once a range has sealed, all of the container's full-scan baselines must be
+reusable from verified results or reconstructible from verified, complete
+pages. A new scan cannot be paired with an earlier seal; use a new backup ID
+if a baseline is lost.
 
 Gremlin export:
 
@@ -956,6 +969,36 @@ malformed or unsupported operation envelopes. For AVD input, the read-only
 restore planner replays create, replace, and delete identities in order to
 validate the expected post-replay item count. Actual target writes, including
 Cosmos `DeleteItem` replay, remain blocked until restore `Apply` is implemented.
+
+### 14.2 NoSQL backup consistency
+
+New NoSQL manifests include `accountMetadata.backupConsistency`:
+
+| Field | Meaning |
+| --- | --- |
+| `source` | `ConfiguredAccount`: the tool reads the configured account and does not verify that it represents a frozen point in time. |
+| `changeFeedBoundary` | `PerFeedRange` if Change Feed positions were recorded, or `None` for a full export without Change Feed sealing. |
+| `isPointInTimeSnapshot` | `false` for either mode. A completed export is not a shared point-in-time snapshot. |
+
+`accountMetadata.consistency` is the account's default read consistency when
+its metadata was read. Even `Strong` consistency does not put separate range
+reads at the same instant.
+
+Each sealed range has its own `changeFeedPositions` entry. The start token
+anchors the full scan after the initial HTTP 304; the end token records where
+that range's final catch-up reached HTTP 304 after the container's full scans
+finished. The delta can also contain changes saved during initialization or
+scan-time polling. Final catch-up starts after the same full-scan barrier, but
+the ranges can stop at different points. These are opaque cursors, not timestamps.
+`startTimeUtc` and `sealTimeUtc` describe the backup operation and manifest
+finalization; neither is a recovery point.
+
+If a common time `T` is required, export from a separately verified fixed-time
+source, such as a frozen, isolated account restored with native PITR where
+supported. LTRTool does not create or verify that source. This metadata addition
+does not change the schema version, and older schema-v2 backups without it
+remain readable. Restore planning continues to derive its warnings from the
+recorded Change Feed modes and positions.
 
 ## 15. Operational controls
 

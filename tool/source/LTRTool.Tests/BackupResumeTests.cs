@@ -308,13 +308,30 @@ public sealed class BackupResumeTests
     }
 
     [TestMethod]
-    public async Task NoSqlCompletedDeltaCanBeReusedWithoutTemporaryPages()
+    [DataRow("intact")]
+    [DataRow("reconstructible")]
+    [DataRow("lost")]
+    public async Task NoSqlCompletedDeltaReuseRequiresTheOriginalFullScanBaseline(string baseline)
     {
         await using var fixture = new NoSqlResumeFixture();
         var page = await fixture.WriteFileAsync(
             NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"a"}""");
         await fixture.BindAsync(NoSqlResumeFixture.Start(1));
-        await fixture.AddDependentProgressAsync("data-file");
+        const string baselineRecord = """{"id":"base"}""";
+        var fullPart = await fixture.WriteFileAsync("data/db/items/part-00001.json.gz", baselineRecord);
+        if (baseline == "reconstructible")
+        {
+            await fixture.WriteFileAsync(
+                ".pages/data/db/items/range-00001/page-00000001.json.gz", baselineRecord);
+            await fixture.Checkpoints.SetCheckpointAsync(
+                "nosql:data:db:items:00001",
+                new NoSqlPageCheckpoint(
+                    2, fixture.Cursor.FeedRangeJson, 500, 64L * 1024 * 1024, null, 1, 1, 0, true));
+        }
+        if (baseline != "intact")
+        {
+            File.Delete(fullPart.LocalPath);
+        }
         await fixture.WriteFileAsync(
             "changefeed/db/items/delta-00001.json.gz", """{"id":"a"}""", """{"id":"b"}""");
         await fixture.Checkpoints.SetCheckpointAsync(
@@ -323,14 +340,29 @@ public sealed class BackupResumeTests
                 "db", "items", "range-json", NoSqlResumeFixture.OriginalStart, "end", 2, 0));
         File.Delete(page.LocalPath);
 
-        var start = await fixture.ReadStartAsync();
-        var result = await fixture.Exporter.TryReuseChangeFeedAsync(
-            fixture.Checkpoints, "db", "items", fixture.Cursor);
+        var run = fixture.Exporter.ExportWhileCollectingChangeFeedAsync(
+            fixture.Checkpoints, "db", "items", [fixture.Cursor], 1, TimeSpan.FromSeconds(3),
+            (index, readSlots, requireBaseline, token) => fixture.Exporter.ExportFeedRangeAsync(
+                fixture.Checkpoints, "db", "items", index, fixture.Cursor.FeedRangeJson,
+                readSlots, requireBaseline,
+                _ => throw new InvalidOperationException("The original baseline must not be re-scanned."),
+                token),
+            (_, _) => throw new InvalidOperationException("The completed delta must not be fetched again."));
 
-        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, start!.ContinuationToken);
-        Assert.IsNotNull(result);
-        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, result.Position.StartContinuationToken);
-        Assert.AreEqual(2L, result.Position.ChangeCount);
+        if (baseline == "lost")
+        {
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() => run);
+            Assert.Contains("full-scan baseline cannot be reused", error.Message, StringComparison.Ordinal);
+            Assert.Contains("new backup ID", error.Message, StringComparison.Ordinal);
+            return;
+        }
+        var result = await run;
+        CollectionAssert.AreEqual(new[] { baselineRecord },
+            await GzipJsonLines.ReadAsync(result.Ranges.Single().File.LocalPath));
+        var position = result.Deltas.Single().Position;
+        Assert.AreEqual(NoSqlResumeFixture.OriginalStart, position.StartContinuationToken);
+        Assert.AreEqual("end", position.EndContinuationToken);
+        Assert.AreEqual(2L, position.ChangeCount);
     }
 
     [TestMethod]
@@ -543,6 +575,206 @@ public sealed class BackupResumeTests
         finally
         {
             caller.Cancel();
+        }
+    }
+
+    [TestMethod]
+    public async Task NoSqlCollectsAfterAnIdlePollAndSealsOnlyAfterAllScans()
+    {
+        var time = new CollectionTestClock();
+        await using var fixture = new NoSqlResumeFixture(timeProvider: time);
+        var first = fixture.Cursor;
+        var second = new ChangeFeedCursor(1, "second-range", "second-start", 0);
+        await fixture.BindAsync(NoSqlResumeFixture.Start());
+        await fixture.BindAsync(NoSqlResumeFixture.Start() with
+        {
+            FeedRangeJson = second.FeedRangeJson,
+            ContinuationToken = second.StartContinuationToken
+        }, second.Index);
+
+        var finishLastScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pageCollected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRangeReadsAfterPage = 0;
+        var guard = TimeSpan.FromSeconds(10);
+        using var caller = new CancellationTokenSource(guard);
+        var running = fixture.CollectDuringScanAsync(
+            [first, second],
+            async (index, _, token) =>
+            {
+                if (index == second.Index)
+                {
+                    await finishLastScan.Task.WaitAsync(token);
+                }
+                return await fixture.ScanResultAsync(index);
+            },
+            (index, continuation) => new TestChangeFeedIterator(async token =>
+            {
+                if (index == second.Index)
+                {
+                    return ChangeFeedResponse(HttpStatusCode.NotModified, "second-idle");
+                }
+                switch (continuation)
+                {
+                    case NoSqlResumeFixture.OriginalStart:
+                        return ChangeFeedResponse(HttpStatusCode.NotModified, "first-idle");
+                    case "first-idle":
+                        return ChangeFeedResponse(HttpStatusCode.OK, "first-collected",
+                            """[{"id":"during-scan"}]""");
+                    case "first-collected":
+                        if (Interlocked.Increment(ref firstRangeReadsAfterPage) == 1)
+                        {
+                            pageCollected.SetResult();
+                            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                        }
+                        Assert.IsTrue(finishLastScan.Task.IsCompletedSuccessfully);
+                        return ChangeFeedResponse(HttpStatusCode.OK, "first-tail",
+                            """[{"id":"final-catch-up"}]""");
+                    case "first-tail":
+                        return ChangeFeedResponse(HttpStatusCode.NotModified, "first-sealed");
+                    default:
+                        throw new InvalidOperationException("The Change Feed read used the wrong checkpoint.");
+                }
+            }),
+            caller.Token);
+        try
+        {
+            await time.BothPollDelaysScheduled.WaitAsync(caller.Token);
+            var idle = await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedCheckpoint>(
+                NoSqlResumeFixture.CatchUpScope);
+            Assert.IsNotNull(idle);
+            Assert.IsFalse(idle.Complete);
+            Assert.AreEqual("first-idle", idle.EndContinuationToken);
+
+            time.Advance(TimeSpan.FromSeconds(5));
+            await pageCollected.Task.WaitAsync(caller.Token);
+            var collected = await fixture.Checkpoints.GetCheckpointAsync<NoSqlChangeFeedCheckpoint>(
+                NoSqlResumeFixture.CatchUpScope);
+            Assert.IsNotNull(collected);
+            Assert.AreEqual("first-collected", collected.EndContinuationToken);
+            Assert.AreEqual(1L, collected.ItemCount);
+            Assert.IsFalse(collected.Complete);
+            Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<ChangeFeedPosition>(
+                NoSqlResumeFixture.PositionScope));
+            Assert.IsFalse(running.IsCompleted);
+
+            finishLastScan.SetResult();
+            var result = await running.WaitAsync(caller.Token);
+
+            Assert.HasCount(2, result.Ranges);
+            Assert.HasCount(2, result.Deltas);
+            var delta = result.Deltas[0];
+            Assert.AreEqual(first.StartContinuationToken, delta.Position.StartContinuationToken);
+            Assert.AreEqual("first-sealed", delta.Position.EndContinuationToken);
+            Assert.AreEqual(2L, delta.Position.ChangeCount);
+            CollectionAssert.AreEqual(
+                new[] { """{"id":"during-scan"}""", """{"id":"final-catch-up"}""" },
+                await GzipJsonLines.ReadAsync(delta.File.LocalPath));
+            Assert.AreEqual(0L, result.Deltas[1].Position.ChangeCount);
+        }
+        finally
+        {
+            await caller.CancelAsync();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task NoSqlScanAndCollectorCancelEachOtherOnFailure(bool failScan)
+    {
+        await using var fixture = new NoSqlResumeFixture();
+        await fixture.BindAsync(NoSqlResumeFixture.Start());
+        var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var collectionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var error = await Assert.ThrowsAsync<IOException>(() => fixture.CollectDuringScanAsync(
+            [fixture.Cursor],
+            async (_, _, token) =>
+            {
+                scanStarted.SetResult();
+                await collectionStarted.Task.WaitAsync(token);
+                if (failScan)
+                {
+                    throw new IOException("Injected full scan failure.");
+                }
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                throw new InvalidOperationException("The scan should have been canceled.");
+            },
+            (_, _) => new TestChangeFeedIterator(async token =>
+            {
+                collectionStarted.SetResult();
+                await scanStarted.Task.WaitAsync(token);
+                if (!failScan)
+                {
+                    throw new IOException("Injected Change Feed read failure.");
+                }
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                throw new InvalidOperationException("The collector should have been canceled.");
+            }),
+            guard.Token));
+
+        var expected = failScan ? "Injected full scan failure." : "Injected Change Feed read failure.";
+        Assert.AreEqual(expected, error.Message);
+        Assert.IsFalse(guard.IsCancellationRequested);
+        Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<ChangeFeedPosition>(
+            NoSqlResumeFixture.PositionScope));
+    }
+
+    [TestMethod]
+    public async Task NoSqlFinalCatchUpStartsItsOwnDeadlineAndRetainsProgressOnTimeout()
+    {
+        var time = new FakeTimeProvider();
+        await using var fixture = new NoSqlResumeFixture(timeProvider: time);
+        await fixture.WriteFileAsync(
+            NoSqlResumeFixture.PagePrefix + "page-00000001.json.gz", """{"id":"before-scan"}""");
+        await fixture.BindAsync(NoSqlResumeFixture.Start(1));
+        var finishScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var onlineReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finalReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        var running = fixture.CollectDuringScanAsync(
+            [fixture.Cursor],
+            async (index, _, token) =>
+            {
+                await finishScan.Task.WaitAsync(token);
+                return await fixture.ScanResultAsync(index);
+            },
+            (_, continuation) => new TestChangeFeedIterator(async token =>
+            {
+                Assert.AreEqual(fixture.Cursor.StartContinuationToken, continuation);
+                var phaseStarted = Interlocked.Increment(ref reads) == 1
+                    ? onlineReadStarted : finalReadStarted;
+                var pendingRead = Task.Delay(Timeout.InfiniteTimeSpan, token);
+                phaseStarted.SetResult();
+                await pendingRead;
+                throw new InvalidOperationException("The in-flight read should have been canceled.");
+            }),
+            guard.Token);
+        try
+        {
+            await onlineReadStarted.Task.WaitAsync(guard.Token);
+            time.Advance(TimeSpan.FromMinutes(1));
+            Assert.IsFalse(running.IsCompleted);
+            finishScan.SetResult();
+            await finalReadStarted.Task.WaitAsync(guard.Token);
+            time.Advance(TimeSpan.FromSeconds(3));
+
+            var error = await Assert.ThrowsAsync<TimeoutException>(() => running.WaitAsync(guard.Token));
+            Assert.Contains("db/items range 1 within 3 seconds", error.Message, StringComparison.Ordinal);
+            Assert.AreEqual(2, reads);
+            var state = await fixture.Exporter.ReadChangeFeedCatchUpCheckpointAsync(
+                fixture.Checkpoints, "db", "items", fixture.Cursor);
+            Assert.AreEqual(1L, state.ItemCount);
+            Assert.IsFalse(state.Complete);
+            Assert.IsNull(await fixture.Checkpoints.GetCheckpointAsync<ChangeFeedPosition>(
+                NoSqlResumeFixture.PositionScope));
+        }
+        finally
+        {
+            await guard.CancelAsync();
         }
     }
 
@@ -1017,7 +1249,8 @@ public sealed class BackupResumeTests
             new LtrBackupSettings().NoSqlChangeFeedMode);
     }
 
-    private static ResponseMessage ChangeFeedResponse(HttpStatusCode status, string continuation)
+    private static ResponseMessage ChangeFeedResponse(
+        HttpStatusCode status, string continuation, string documents = """[{"id":"a"}]""")
     {
         var response = new ResponseMessage(status);
         response.Headers.Add("x-ms-continuation", continuation);
@@ -1025,7 +1258,7 @@ public sealed class BackupResumeTests
         {
             response.Headers.Add("x-ms-request-charge", "1");
             response.Content = new MemoryStream(
-                Encoding.UTF8.GetBytes("""{"Documents":[{"id":"a"}]}"""),
+                Encoding.UTF8.GetBytes($$"""{"Documents":{{documents}}}"""),
                 writable: false);
         }
         return response;
@@ -1038,6 +1271,26 @@ public sealed class BackupResumeTests
 
         public override Task<ResponseMessage> ReadNextAsync(
             CancellationToken cancellationToken = default) => readNext(cancellationToken);
+    }
+
+    private sealed class CollectionTestClock : FakeTimeProvider
+    {
+        private readonly TaskCompletionSource bothPollDelaysScheduled =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int timerCount;
+
+        public Task BothPollDelaysScheduled => bothPollDelaysScheduled.Task;
+
+        public override ITimer CreateTimer(
+            TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (Interlocked.Increment(ref timerCount) == 2)
+            {
+                bothPollDelaysScheduled.SetResult();
+            }
+            return timer;
+        }
     }
 
     private sealed class NoSqlResumeFixture : IAsyncDisposable
@@ -1093,13 +1346,27 @@ public sealed class BackupResumeTests
             Exporter.CaptureChangeFeedStartAsync(
                 Checkpoints, "db", "items", 0, "range-json", timeout, createIterator, cancellationToken);
 
-        public async Task BindAsync(NoSqlChangeFeedStartCheckpoint start)
+        public async Task BindAsync(NoSqlChangeFeedStartCheckpoint start, int index = 0)
         {
-            await Checkpoints.SetCheckpointAsync(StartScope, start);
-            Assert.IsNotNull(await ReadStartAsync());
+            await Checkpoints.SetCheckpointAsync($"nosql:changefeed-start:db:items:{index + 1:D5}", start);
+            Assert.IsNotNull(await Exporter.ReadChangeFeedStartCheckpointAsync(
+                Checkpoints, "db", "items", index, start.FeedRangeJson));
             Assert.IsNotNull(await Checkpoints.GetCheckpointAsync<NoSqlChangeFeedBindingCheckpoint>(
-                BindingScope));
+                $"nosql:changefeed-binding:db:items:{index + 1:D5}"));
         }
+
+        public Task<(FeedRangeExportResult[] Ranges, ChangeFeedCatchUpResult[] Deltas)> CollectDuringScanAsync(
+            IReadOnlyList<ChangeFeedCursor> cursors,
+            Func<int, bool, CancellationToken, Task<FeedRangeExportResult>> scan,
+            Func<int, string, FeedIterator> createIterator,
+            CancellationToken cancellationToken) =>
+            Exporter.ExportWhileCollectingChangeFeedAsync(
+                Checkpoints, "db", "items", cursors, 1, TimeSpan.FromSeconds(3),
+                (index, _, reuse, token) => scan(index, reuse, token), createIterator, cancellationToken);
+
+        public async Task<FeedRangeExportResult> ScanResultAsync(int index) =>
+            new(index == 0 ? Cursor.FeedRangeJson : "second-range",
+                await WriteFileAsync($"data/db/items/part-{index + 1:D5}.json.gz", """{"id":"base"}"""));
 
         public async Task<LocalRecoveryFile> WriteFileAsync(string relativePath, params string[] lines)
         {

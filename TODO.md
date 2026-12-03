@@ -54,8 +54,8 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     structured logs, and strict-reader restore round trips.
 
 - [x] **P0: Bind Change Feed start checkpoints to their full-export baseline.**
-  - Sources: [start checkpoint recovery](tool/source/LTRTool/Services/NoSqlExportService.cs#L387)
-    and [full-export file reuse](tool/source/LTRTool/Services/NoSqlExportService.cs#L259).
+  - Sources: [start checkpoint recovery](tool/source/LTRTool/Services/NoSqlExportService.cs#L514)
+    and [full-export file reuse](tool/source/LTRTool/Services/NoSqlExportService.cs#L381).
   - Added an independent per-range binding before full export. Missing,
     incompatible, or unreadable starts cannot replace a bound original cursor.
   - The approved strict policy rejects existing data/catch-up progress without
@@ -69,7 +69,7 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
     rejecting unsafe prefixes before changing checkpoint records or files.
 
 - [x] **P1: Bound Change Feed cursor initialization.**
-  - Source: [NoSqlExportService.CaptureChangeFeedStartAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L467).
+  - Source: [NoSqlExportService.CaptureChangeFeedStartAsync](tool/source/LTRTool/Services/NoSqlExportService.cs#L588).
   - Uses the configured catch-up duration as an independent per-range
     initialization deadline. Timeout cancels in-flight reads and prevents a
     late HTTP 304 from completing initialization.
@@ -79,16 +79,28 @@ Ordering does not imply dependencies. Checked items are complete; others remain 
   - Virtual-clock tests cover continuously busy ranges, late 304 responses,
     pending reads, and continuation from the last durable page.
 
-- [ ] **P1: Define and record the backup consistency contract.**
-  - Sources: [per-range catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L704)
-    and [manifest construction](tool/source/LTRTool/Services/RecoverySetFinalizer.cs#L179).
-  - Distinguish a live export sealed independently per Feed Range from an
-    export of a fixed-point-in-time static source.
-  - Record the relevant consistency and per-range sealing boundaries. AVD
-    capture and stronger read consistency alone do not provide an account-wide
-    transactional snapshot.
-  - If recovery at a common time `T` is required, use a fixed-point-in-time
-    source workflow. Preserve legacy backup readability when changing metadata.
+- [x] **P1: Define and record the backup consistency contract.**
+  - Sources: [per-range catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L902)
+    and [manifest consistency metadata](tool/source/LTRTool/Services/RecoverySetFinalizer.cs#L173).
+  - The manifest marks configured-account exports as `PerFeedRange` or `None`
+    and explicitly does not claim a point-in-time snapshot. It retains the
+    account's read consistency and each sealed range's existing cursors.
+  - Restore preflight distinguishes AVD, LatestVersion, and unsealed exports.
+    Added manifest round-trip tests without changing schema-v2 legacy reads.
+  - The [documented contract](README.md#142-nosql-backup-consistency) requires
+    a separately verified fixed-time source when a common `T` is needed;
+    PITR source orchestration was not added.
+
+- [x] **Capture Change Feed throughout the full scan, then run final catch-up.**
+  - Source: [scan-time collection and final catch-up](tool/source/LTRTool/Services/NoSqlExportService.cs#L259).
+  - Full scans and collectors share the configured parallelism and RU limits.
+    During scans, HTTP 304 pauses polling without completing the range. Final
+    catch-up only starts after all full scans for the container succeed.
+  - Both phases reuse the same durable page/cursor writes. Resume rejects a
+    lost full-scan baseline if any of the container's ranges already sealed.
+  - Tests cover continued collection after an idle poll, the full-scan
+    barrier, sibling cancellation, final catch-up timeout, and safe resume.
+    The resulting backup still does not claim a shared point in time.
 
 ## Gremlin
 
